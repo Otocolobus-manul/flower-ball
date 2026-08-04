@@ -1,0 +1,116 @@
+import { selectInstance, useAppState } from '../store.ts';
+import type { ValidationLevel } from '../../domain/types.ts';
+import type { Diagnostic } from '../../kernel/diagnostics.ts';
+
+const LEVEL_LABEL: Record<ValidationLevel, string> = {
+  'preview-only': '仅预览',
+  'geometry-checked': '几何已检查',
+  'fabrication-candidate': '制作候选',
+  'physical-verified': '实物已验证',
+};
+
+const LEVEL_HINT: Record<ValidationLevel, string> = {
+  'preview-only': '拓扑可生成，但存在碰撞、模板或装配问题；导出仅供参考。',
+  'geometry-checked': '尺寸、闭合、交叉与静态净空检查通过。',
+  'fabrication-candidate': '模板可排版、装配依赖可解释；仍是启发式保证，不是可装配性证明。',
+  'physical-verified': '该纸张与尺寸版本已实物制作并记录。',
+};
+
+function fmt(n: number, digits = 1): string {
+  if (!Number.isFinite(n)) return '—';
+  return n.toFixed(digits);
+}
+
+export function DiagnosticsPanel(): JSX.Element {
+  const model = useAppState((s) => s.model);
+  const plan = useAppState((s) => s.plan);
+  const computing = useAppState((s) => s.computing);
+  const error = useAppState((s) => s.error);
+  const lastBuildMs = useAppState((s) => s.lastBuildMs);
+
+  if (error) {
+    return <div className="panel-scroll"><div className="alert error">构建失败：{error}</div></div>;
+  }
+  if (!model || !plan) {
+    return <div className="panel-scroll"><p className="hint">{computing ? '计算中…' : '暂无模型'}</p></div>;
+  }
+
+  const level = plan.validationSummary.level;
+  const grouped: Record<'error' | 'warning' | 'info', Diagnostic[]> = { error: [], warning: [], info: [] };
+  for (const d of plan.diagnostics) grouped[d.severity].push(d);
+
+  return (
+    <div className="panel-scroll">
+      <div className={`level-badge level-${level}`}>
+        <strong>{LEVEL_LABEL[level]}</strong>
+        <span>{LEVEL_HINT[level]}</span>
+      </div>
+
+      <div className="metric-grid">
+        <Metric label="实例" value={String(model.metrics.instanceCount)} />
+        <Metric label="交叉" value={String(model.metrics.crossingCount)} />
+        <Metric label="三角形" value={String(model.metrics.triangleCount)} />
+        <Metric label="纸带总长" value={`${fmt(model.metrics.totalStripLengthMm / 10)} cm`} />
+        <Metric label="用纸面积" value={`${fmt(model.metrics.paperAreaMm2 / 100)} cm²`} />
+        <Metric label="非设计净空" value={`${fmt(model.metrics.minNonDesignClearanceMm, 2)} mm`} />
+        <Metric label="交叉净空" value={`${fmt(model.metrics.minCrossingClearanceMm, 2)} mm`} />
+        <Metric label="最大交织位移" value={`${fmt(model.metrics.maxDisplacementMm, 2)} mm`} />
+        <Metric label="V 折二面角" value={`${fmt(model.metrics.vFoldAngleDeg, 0)}° / 槽深 ${fmt(model.metrics.vFoldDepthMm, 2)} mm`} />
+        <Metric label="折向翻转" value={`${model.metrics.foldFlipCount} 处`} />
+        <Metric label="交叉所需分离" value={`${fmt(model.metrics.maxCrossingSeparationMm, 2)} mm`} />
+        <Metric label="折向余量" value={`${fmt(model.metrics.minCrossingFoldMarginMm, 2)} mm`} />
+        <Metric label="parity 分量" value={String(model.parity.componentCount)} />
+        <Metric label="构建耗时" value={`${fmt(lastBuildMs, 0)} ms`} />
+      </div>
+
+      {(['error', 'warning', 'info'] as const).map((severity) => (
+        grouped[severity].length > 0 && (
+          <div className="diagnostic-group" key={severity}>
+            <h4>
+              {severity === 'error' ? '错误' : severity === 'warning' ? '警告' : '提示'}
+              <span>{grouped[severity].length}</span>
+            </h4>
+            {grouped[severity].map((d, i) => (
+              <div className={`diagnostic ${severity}`} key={`${d.code}_${i}`}>
+                <div className="diagnostic-head">
+                  <code>{d.code}</code>
+                  <span className={`confidence ${d.confidence}`}>
+                    {d.confidence === 'checked' ? '确定性检查' : '启发式'}
+                  </span>
+                </div>
+                <p>{d.message}</p>
+                {d.hint && <p className="hint">建议：{d.hint}</p>}
+                {d.instanceIds && d.instanceIds.length > 0 && (
+                  <div className="diagnostic-links">
+                    {d.instanceIds.slice(0, 4).map((id) => (
+                      <button key={id} type="button" onClick={() => selectInstance(id)}>{id.slice(-10)}</button>
+                    ))}
+                  </div>
+                )}
+                {d.crossingKeys && d.crossingKeys.length > 0 && (
+                  <p className="hint">冲突链：{d.crossingKeys.slice(0, 6).join(' → ')}</p>
+                )}
+              </div>
+            ))}
+          </div>
+        )
+      ))}
+
+      <div className="caveats">
+        <h4>承诺边界</h4>
+        <ul>
+          {plan.validationSummary.caveats.map((c) => <li key={c}>{c}</li>)}
+        </ul>
+      </div>
+    </div>
+  );
+}
+
+function Metric(props: { label: string; value: string }): JSX.Element {
+  return (
+    <div className="metric">
+      <span>{props.label}</span>
+      <strong>{props.value}</strong>
+    </div>
+  );
+}

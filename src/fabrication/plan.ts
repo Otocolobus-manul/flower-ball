@@ -1,0 +1,727 @@
+/**
+ * 制作方案编译器（01-architecture.md §8，02-algorithms.md §10）。
+ * 输入唯一源数据 + 派生几何，输出 FabricationPlan；SVG/PDF/步骤查看器都从它派生。
+ */
+import type {
+  PaperBallDocument, PolyhedralSkeletonPath, UnitProgram, ValidationLevel,
+} from '../domain/types.ts';
+import { skeletonSpec } from '../kernel/skeleton.ts';
+import { jointOf, jointRecipeFor } from './joints.ts';
+import type { DerivedModel } from '../kernel/build.ts';
+import type { UnitInstance } from '../kernel/placement.ts';
+import { countBySeverity, type Diagnostic } from '../kernel/diagnostics.ts';
+import { hashSeed } from '../domain/rng.ts';
+import { distance, dot, normalize, scale as vscale, sub, type Vec3 } from '../kernel/math.ts';
+import {
+  buildStripLayout, creaseEndpoints, type StripLayout, type StripPiece,
+} from './stripTemplate.ts';
+import {
+  PAPER_SIZES,
+  type AssemblyStep, type BomItem, type CameraSpec, type FabricationPlan,
+  type PagePlacement, type TemplateLabel, type TemplatePage, type TemplatePath,
+  type TemplatePiece,
+} from './types.ts';
+
+const PIECE_GAP_MM = 5;
+
+interface InstanceRecipe {
+  readonly recipeKey: string;
+  readonly unit: UnitProgram;
+  readonly colorIndex: number;
+  readonly segmentLengthsMm: number[];
+  readonly turnAnglesRad: number[];
+  /** 闭合回路（胶粘搭接）还是开口纸带（端头折片互锁） */
+  readonly closed: boolean;
+}
+
+/** 量化到明确的制造公差后再散列，避免浮点噪声阻止合并（02-algorithms.md §10.1） */
+const LENGTH_TOLERANCE_MM = 0.1;
+const ANGLE_TOLERANCE_DEG = 0.1;
+
+function normalizedCycle(lengths: readonly number[], turns: readonly number[]): string[] {
+  const n = lengths.length;
+  const tokens = (offset: number): string[] => {
+    const out: string[] = [];
+    for (let i = 0; i < n; i++) {
+      const k = (i + offset) % n;
+      out.push(
+        `${Math.round(lengths[k] / LENGTH_TOLERANCE_MM)}:` +
+        `${Math.round((turns[k] * 180) / Math.PI / ANGLE_TOLERANCE_DEG)}`,
+      );
+    }
+    return out;
+  };
+  let best = tokens(0);
+  for (let o = 1; o < n; o++) {
+    const cand = tokens(o);
+    if (cand.join('|') < best.join('|')) best = cand;
+  }
+  return best;
+}
+
+function instanceRecipe(
+  doc: PaperBallDocument,
+  instance: UnitInstance,
+  unit: UnitProgram,
+): InstanceRecipe {
+  const pts = instance.points;
+  const n = pts.length;
+  const closed = instance.closed;
+  const segmentLengthsMm: number[] = [];
+  const turnAnglesRad: number[] = [];
+  const segCount = closed ? n : n - 1;
+  for (let i = 0; i < segCount; i++) {
+    segmentLengthsMm.push(distance(pts[i], pts[(i + 1) % n]));
+  }
+  // 闭合回路每段后面都有一个拐角；开口纸带只有内部拐角（段数 − 1）
+  for (let i = 0; i < segCount - (closed ? 0 : 1); i++) {
+    const dIn = normalize(sub(pts[(i + 1) % n], pts[i]));
+    const dOut = normalize(sub(pts[(i + 2) % n], pts[(i + 1) % n]));
+    turnAnglesRad.push(Math.acos(Math.max(-1, Math.min(1, dot(dIn, dOut)))));
+  }
+  // 闭合回路的模板可以从任一段开始，所以用旋转归一化的循环键；
+  // 开口纸带有确定的两端，只做「正向 / 反向」归一化。
+  const shape = closed
+    ? normalizedCycle(segmentLengthsMm, turnAnglesRad).join('|')
+    : normalizedOpen(segmentLengthsMm, turnAnglesRad);
+  const recipeKey = `rk_${hashSeed(
+    unit.id,
+    shape,
+    Math.round(unit.strip.widthMm / LENGTH_TOLERANCE_MM),
+    Math.round(unit.strip.previewThicknessMm * 1000),
+    instance.colorIndex,
+    doc.fabrication.join,
+    doc.fabrication.paper,
+  ).toString(36)}`;
+  return {
+    recipeKey, unit, colorIndex: instance.colorIndex, segmentLengthsMm, turnAnglesRad, closed,
+  };
+}
+
+/** 开口纸带的形状键：正反两个方向取字典序较小者 */
+function normalizedOpen(lengths: readonly number[], turns: readonly number[]): string {
+  const token = (l: number, t: number | undefined): string =>
+    `${Math.round(l / LENGTH_TOLERANCE_MM)}:${t === undefined ? '-' : Math.round((t * 180) / Math.PI / ANGLE_TOLERANCE_DEG)}`;
+  const forward = lengths.map((l, i) => token(l, turns[i])).join('|');
+  const reversedLengths = [...lengths].reverse();
+  const reversedTurns = [...turns].reverse();
+  const backward = reversedLengths.map((l, i) => token(l, reversedTurns[i])).join('|');
+  return forward < backward ? forward : backward;
+}
+
+function pieceToPaths(
+  piece: StripPiece,
+  widthMm: number,
+  layout: StripLayout,
+  glueTabMm: number,
+  /** 骨架单元：两端折片长度，画成锁合区 */
+  endTabMm?: number,
+): TemplatePath[] {
+  const paths: TemplatePath[] = [];
+  const L = piece.lengthMm;
+  paths.push({
+    role: 'cut',
+    points: [[0, 0], [L, 0], [L, widthMm], [0, widthMm]],
+    closed: true,
+  });
+  for (const crease of piece.creases) {
+    const { from, to } = creaseEndpoints(crease, piece.startMm, widthMm);
+    paths.push({
+      role: crease.mountain ? 'crease-mountain' : 'crease-valley',
+      points: [from, to],
+      closed: false,
+    });
+  }
+  // 中心 V 折线：裁剪到本片范围内
+  for (const span of layout.spine) {
+    const from = Math.max(span.fromMm, piece.startMm) - piece.startMm;
+    const to = Math.min(span.toMm, piece.startMm + L) - piece.startMm;
+    if (to - from < 1e-6) continue;
+    paths.push({
+      role: span.mountain ? 'crease-mountain' : 'crease-valley',
+      points: [[from, widthMm / 2], [to, widthMm / 2]],
+      closed: false,
+    });
+  }
+  if (endTabMm !== undefined && endTabMm > 0) {
+    // 折片区：塞进相邻纸带 V 形槽的那一段
+    if (piece.startMm < endTabMm) {
+      const to = Math.min(endTabMm - piece.startMm, L);
+      paths.push({
+        role: 'lock-area',
+        points: [[0, 0], [to, 0], [to, widthMm], [0, widthMm]],
+        closed: true,
+      });
+    }
+    const tailStart = layout.totalLengthMm - endTabMm;
+    if (piece.startMm + L > tailStart) {
+      const from = Math.max(tailStart - piece.startMm, 0);
+      paths.push({
+        role: 'lock-area',
+        points: [[from, 0], [L, 0], [L, widthMm], [from, widthMm]],
+        closed: true,
+      });
+    }
+  }
+  if (piece.glueTailMm > 0) {
+    paths.push({
+      role: 'glue-area',
+      points: [[L - glueTabMm, 0], [L, 0], [L, widthMm], [L - glueTabMm, widthMm]],
+      closed: true,
+    });
+  }
+  if (piece.spliceTailMm > 0) {
+    paths.push({
+      role: 'splice-area',
+      points: [[L - piece.spliceTailMm, 0], [L, 0], [L, widthMm], [L - piece.spliceTailMm, widthMm]],
+      closed: true,
+    });
+  }
+  if (piece.spliceHeadMm > 0) {
+    paths.push({
+      role: 'splice-area',
+      points: [[0, 0], [piece.spliceHeadMm, 0], [piece.spliceHeadMm, widthMm], [0, widthMm]],
+      closed: true,
+    });
+  }
+  // 方向标记：起点箭头（避开中心折线，画在靠上四分之一处）
+  paths.push({
+    role: 'guide',
+    points: [[2, widthMm / 4], [8, widthMm / 4], [6, widthMm / 4 - 1.5]],
+    closed: false,
+  });
+  return paths;
+}
+
+function pieceLabels(
+  label: string,
+  pieceIndex: number,
+  pieceCount: number,
+  widthMm: number,
+): TemplateLabel[] {
+  const text = pieceCount > 1
+    ? `${label} · 片 ${pieceIndex + 1}/${pieceCount}`
+    : label;
+  return [
+    { at: [10, widthMm / 2 + 0.9], text, sizeMm: Math.min(3.2, widthMm * 0.4), rotationDeg: 0 },
+  ];
+}
+
+function buildTemplates(
+  doc: PaperBallDocument,
+  model: DerivedModel,
+  warnings: string[],
+  errors: string[],
+): { pieces: TemplatePiece[]; bom: BomItem[] } {
+  const unitById = new Map(doc.units.map((u) => [u.id, u]));
+  const groups = new Map<string, { recipe: InstanceRecipe; instances: UnitInstance[] }>();
+  for (const instance of model.instances) {
+    const unit = unitById.get(instance.unitId);
+    if (!unit) continue;
+    const recipe = instanceRecipe(doc, instance, unit);
+    const group = groups.get(recipe.recipeKey);
+    if (group) group.instances.push(instance);
+    else groups.set(recipe.recipeKey, { recipe, instances: [instance] });
+  }
+
+  const paper = PAPER_SIZES[doc.fabrication.paper];
+  // 模板页按横向使用：纸带沿长边排布，尽量避免拼接
+  const usableLengthMm = Math.max(paper.widthMm, paper.heightMm) - 2 * doc.fabrication.pageMarginMm;
+
+  const pieces: TemplatePiece[] = [];
+  const bom: BomItem[] = [];
+  const orderedKeys = [...groups.keys()].sort();
+
+  orderedKeys.forEach((key, groupIndex) => {
+    const { recipe, instances } = groups.get(key)!;
+    const width = recipe.unit.strip.widthMm;
+    const joint = jointOf(recipe.unit);
+    let endTab: { lengthMm: number; creaseAngleRad: number } | undefined;
+    if (joint) {
+      const jointRecipe = jointRecipeFor(joint.kind);
+      if (!jointRecipe) {
+        // 02-algorithms.md §4.2：没有注册配方的节点不允许生成制作方案
+        errors.push(`单元「${recipe.unit.label}」的节点类型 ${joint.kind} 没有注册制作配方`);
+        return;
+      }
+      const vertexAngle = skeletonSpec(
+        (recipe.unit as { path: PolyhedralSkeletonPath }).path,
+      ).vertexEdgeAngleRad;
+      endTab = {
+        lengthMm: joint.tabLengthMm,
+        creaseAngleRad: jointRecipe.tabCreaseAngleRad(vertexAngle),
+      };
+      if (joint.tabLengthMm < jointRecipe.minTabLengthMm(width)) {
+        warnings.push(
+          `${recipe.unit.label}：折片 ${joint.tabLengthMm} mm 短于建议下限 `
+          + `${jointRecipe.minTabLengthMm(width).toFixed(1)} mm（约 1.2 倍纸带宽），可能抓不住相邻纸带`,
+        );
+      }
+      warnings.push(`${recipe.unit.label}：${jointRecipe.describe(joint, vertexAngle)}`);
+      warnings.push(...jointRecipe.caveats.map((c) => `${recipe.unit.label}：${c}`));
+    }
+    const layout = buildStripLayout({
+      segmentLengthsMm: recipe.segmentLengthsMm,
+      turnAnglesRad: recipe.turnAnglesRad,
+      widthMm: width,
+      glueTabMm: doc.fabrication.glueTabLengthMm,
+      foldAllowanceMm: doc.fabrication.foldAllowanceMm,
+      spliceTabMm: doc.fabrication.spliceTabLengthMm,
+      maxPieceLengthMm: usableLengthMm,
+      closed: recipe.closed,
+      endTab,
+    });
+    warnings.push(...layout.warnings.map((w) => `${recipe.unit.label}：${w}`));
+    errors.push(...layout.errors.map((e) => `${recipe.unit.label}：${e}`));
+    if (layout.endsOnOppositeFace) {
+      warnings.push(
+        `${recipe.unit.label}：折角数为奇数，纸带首尾位于不同面，胶片需贴在内侧（配色会呈现正反面交替）`,
+      );
+    }
+
+    const colorHex = doc.palette[recipe.colorIndex % doc.palette.length];
+    const code = String.fromCharCode(65 + (groupIndex % 26));
+    const label = `${recipe.unit.label} · ${code}`;
+    layout.pieces.forEach((piece, pieceIndex) => {
+      pieces.push({
+        id: `${key}_p${pieceIndex}`,
+        recipeKey: key,
+        label,
+        code,
+        pieceIndex,
+        pieceCount: layout.pieces.length,
+        widthMm: width,
+        lengthMm: piece.lengthMm,
+        paths: pieceToPaths(piece, width, layout, doc.fabrication.glueTabLengthMm, endTab?.lengthMm),
+        labels: pieceLabels(label, pieceIndex, layout.pieces.length, width),
+        colorHex,
+        quantity: instances.length,
+      });
+    });
+
+    bom.push({
+      recipeKey: key,
+      label,
+      code,
+      unitId: recipe.unit.id,
+      colorIndex: recipe.colorIndex,
+      colorHex,
+      quantity: instances.length,
+      spareQuantity: Math.max(1, Math.ceil(instances.length * 0.1)),
+      stripLengthMm: layout.totalLengthMm,
+      stripWidthMm: width,
+      paperAreaMm2: layout.totalLengthMm * width * instances.length,
+      creaseCount: layout.creases.length,
+      instanceIds: instances.map((i) => i.id),
+    });
+  });
+
+  return { pieces, bom };
+}
+
+function packPages(doc: PaperBallDocument, pieces: readonly TemplatePiece[]): TemplatePage[] {
+  const paper = PAPER_SIZES[doc.fabrication.paper];
+  const pageW = Math.max(paper.widthMm, paper.heightMm);
+  const pageH = Math.min(paper.widthMm, paper.heightMm);
+  const margin = doc.fabrication.pageMarginMm;
+  const calibrationBandMm = 12;
+  const usableW = pageW - 2 * margin;
+  const usableH = pageH - 2 * margin - calibrationBandMm;
+
+  const pages: TemplatePage[] = [];
+  let placements: PagePlacement[] = [];
+  let cursorX = margin;
+  let cursorY = margin + calibrationBandMm;
+  let rowHeight = 0;
+
+  const flush = (): void => {
+    pages.push({ index: pages.length, widthMm: pageW, heightMm: pageH, placements });
+    placements = [];
+    cursorX = margin;
+    cursorY = margin + calibrationBandMm;
+    rowHeight = 0;
+  };
+
+  for (const piece of pieces) {
+    for (let copy = 0; copy < piece.quantity; copy++) {
+      if (cursorX + piece.lengthMm > margin + usableW) {
+        cursorX = margin;
+        cursorY += rowHeight + PIECE_GAP_MM;
+        rowHeight = 0;
+      }
+      if (cursorY + piece.widthMm > margin + calibrationBandMm + usableH) {
+        flush();
+      }
+      placements.push({
+        pieceId: piece.id,
+        copyIndex: copy,
+        originMm: [cursorX, cursorY],
+        rotationDeg: 0,
+      });
+      cursorX += piece.lengthMm + PIECE_GAP_MM;
+      rowHeight = Math.max(rowHeight, piece.widthMm);
+    }
+  }
+  if (placements.length > 0) flush();
+  if (pages.length === 0) pages.push({ index: 0, widthMm: pageW, heightMm: pageH, placements: [] });
+  return pages;
+}
+
+function centroidOf(points: readonly Vec3[]): Vec3 {
+  const sum = points.reduce<Vec3>((a, p) => [a[0] + p[0], a[1] + p[1], a[2] + p[2]], [0, 0, 0]);
+  return vscale(sum, 1 / points.length);
+}
+
+function cameraFor(target: Vec3, radiusMm: number): CameraSpec {
+  const dir = normalize(target);
+  const safe: Vec3 = dir[0] === 0 && dir[1] === 0 && dir[2] === 0 ? [0.6, 0.4, 1] : dir;
+  const pos = vscale(normalize(safe), radiusMm * 3.2);
+  return { position: [pos[0], pos[1], pos[2]], target: [0, 0, 0] };
+}
+
+/**
+ * 逐实例的 V 折折向说明：从纸带起点算，V 口先朝哪一侧、在哪些弧长位置翻转。
+ * 翻转点处纸带瞬时摊平，再朝相反方向折回去。
+ */
+function foldPlanText(model: DerivedModel, instance: UnitInstance): string {
+  const fold = model.fold.byInstance.get(instance.index);
+  if (!fold) return '';
+  const normal = model.planeNormals[instance.index];
+  const outward = normal ? dot(normal, centroidOf(instance.points)) >= 0 : true;
+  const side = (sign: number): string => ((sign > 0) === outward ? '朝外' : '朝内');
+  const start = `V 口自纸带起点起${side(fold.startSign)}`;
+  if (fold.flipsAtMm.length === 0) {
+    return `${start}（山脊${side(-fold.startSign)}），整条不翻转。`;
+  }
+  const flips = fold.flipsAtMm
+    .map((at, i) => `${at.toFixed(0)} mm 处翻成${side(i % 2 === 0 ? -fold.startSign : fold.startSign)}`)
+    .join('，');
+  return `${start}，在 ${flips}（翻转处先摊平再折回，各留约 5 mm 过渡）。`;
+}
+
+function buildAssemblySteps(
+  doc: PaperBallDocument,
+  model: DerivedModel,
+  bom: readonly BomItem[],
+): { steps: AssemblyStep[]; warnings: string[] } {
+  const warnings: string[] = [];
+  const radius = doc.carrier.circumradiusMm;
+  const ordered = [...model.instances].sort((a, b) => {
+    const ca = centroidOf(a.points);
+    const cb = centroidOf(b.points);
+    return ca[2] - cb[2] || ca[1] - cb[1] || ca[0] - cb[0] || (a.id < b.id ? -1 : 1);
+  });
+  const orderIndex = new Map(ordered.map((inst, i) => [inst.index, i]));
+
+  const crossPartners = new Map<number, Set<number>>();
+  for (const c of model.crossings) {
+    if (!crossPartners.has(c.a)) crossPartners.set(c.a, new Set());
+    if (!crossPartners.has(c.b)) crossPartners.set(c.b, new Set());
+    crossPartners.get(c.a)!.add(c.b);
+    crossPartners.get(c.b)!.add(c.a);
+  }
+
+  const steps: AssemblyStep[] = [];
+  const push = (s: Omit<AssemblyStep, 'index'>): void => {
+    steps.push({ ...s, index: steps.length });
+  };
+
+  const foldAngleDeg = doc.units[0]?.strip.vFold.angleDeg ?? 180;
+  const allOutward = doc.units.every((u) => u.strip.vFold.orientation === 'outward');
+  const skeletal = doc.units.some((u) => u.family === 'skeletal-module');
+  push({
+    action: 'prepare',
+    title: '裁切与预折',
+    detail: [
+      `按 1:1 模板裁切全部 ${bom.reduce((n, b) => n + b.quantity, 0)} 条纸带（另备 ${bom.reduce((n, b) => n + b.spareQuantity, 0)} 条）。`,
+      skeletal
+        ? '每条纸带是直的：只需在两端沿斜折线折出折片（180° 平折），中间不拐弯。'
+        : '沿斜折线预折：实线为山折、虚线为谷折，每处都是 180° 平折，折后纸带方向转过一个外角。',
+      `沿贯穿全长的中心折线把纸带折成 V 形截面（两翼夹角约 ${foldAngleDeg.toFixed(0)}°）——`
+      + '交叉处就是靠这个折向让开对方的，纸带摊平就一定会互相穿插。',
+      allOutward
+        ? '所有纸带折向一致：山脊朝球外、V 口朝球心，整条不翻转。'
+        : '中心折线的山/谷在每个拐角处交替（平折会把纸带翻面）；实际朝内还是朝外按各单元的放置步骤。',
+      skeletal
+        ? '折片先只折出折痕、不要压死——纸带要能穿过已完成的骨架，穿好后再锁顶点。'
+        : '暂时不要粘合闭环——纸带必须保持展开才能穿过已完成的单元。',
+    ].join('\n'),
+    involvedInstanceIds: [],
+    requiresInstanceIds: [],
+    camera: cameraFor([0.6, 0.4, 1], radius),
+    explodeFactor: 0.35,
+    warnings: [],
+  });
+
+  const skeletalUnits = doc.units.filter((u) => u.family === 'skeletal-module');
+  if (skeletalUnits.length > 0) {
+    warnings.push(
+      '装配顺序是显式线性顺序，其可行性依赖「后装的骨架可以从已完成骨架的空隙穿进去」这一前提，'
+      + '尚未做通用装配可达性证明（见 ADR-003）。',
+    );
+    buildSkeletonSteps(doc, ordered, orderIndex, crossPartners, push, radius);
+    return { steps, warnings };
+  }
+
+  const closedSoFar: string[] = [];
+  for (const inst of ordered) {
+    const partners = crossPartners.get(inst.index) ?? new Set<number>();
+    const earlier = [...partners]
+      .filter((p) => (orderIndex.get(p) ?? Infinity) < (orderIndex.get(inst.index) ?? 0))
+      .map((p) => model.instances[p].id);
+    const later = [...partners].filter((p) => (orderIndex.get(p) ?? -1) > (orderIndex.get(inst.index) ?? 0));
+    const cam = cameraFor(centroidOf(inst.points), radius);
+    const stepWarnings: string[] = [];
+    if (later.length > 0) {
+      stepWarnings.push(`还有 ${later.length} 个单元将穿过本单元，闭合后不要施加过大张力。`);
+    }
+
+    push({
+      action: 'place',
+      title: `放置 ${inst.id}`,
+      detail: [
+        earlier.length > 0
+          ? `把展开的纸带穿过已完成的 ${earlier.join('、')}，按预览中的位置对齐。`
+          : '把展开的纸带放到起始位置。',
+        foldPlanText(model, inst),
+      ].filter(Boolean).join('\n'),
+      involvedInstanceIds: [inst.id],
+      requiresInstanceIds: [...closedSoFar],
+      camera: cam,
+      explodeFactor: 0,
+      warnings: stepWarnings,
+    });
+    push({
+      action: 'close',
+      title: `闭合 ${inst.id}`,
+      detail: '沿全部折线折好，把纸带首尾对齐成闭环，此时先不上胶，检查穿插关系是否与预览一致。',
+      involvedInstanceIds: [inst.id],
+      requiresInstanceIds: [...closedSoFar],
+      camera: cam,
+      explodeFactor: 0,
+      warnings: [],
+    });
+    push({
+      action: 'glue',
+      title: `粘合 ${inst.id}`,
+      detail: `在标记为胶粘区的 ${doc.fabrication.glueTabLengthMm} mm 搭接段上胶并压实。`,
+      involvedInstanceIds: [inst.id],
+      requiresInstanceIds: [...closedSoFar],
+      camera: cam,
+      explodeFactor: 0,
+      warnings: [],
+    });
+    closedSoFar.push(inst.id);
+  }
+
+  warnings.push(
+    '装配顺序是显式线性顺序，其可行性依赖「纸带在闭合前可穿过已完成单元」这一前提，'
+    + '尚未做通用装配可达性证明（见 ADR-003）。',
+  );
+  return { steps, warnings };
+}
+
+/**
+ * 骨架单元的装配步骤按**拷贝**分组：一个四面体的 6 条棱先摆位、再在 4 个顶点上互锁。
+ * 逐条纸带地讲「闭合再上胶」在这里是错的——骨架没有闭环，闭合发生在顶点。
+ */
+function buildSkeletonSteps(
+  doc: PaperBallDocument,
+  ordered: readonly UnitInstance[],
+  orderIndex: ReadonlyMap<number, number>,
+  crossPartners: ReadonlyMap<number, Set<number>>,
+  push: (s: Omit<AssemblyStep, 'index'>) => void,
+  radius: number,
+): void {
+  const groups = new Map<string, UnitInstance[]>();
+  for (const inst of ordered) {
+    const key = `${inst.layerId}#${inst.groupIndex}`;
+    const list = groups.get(key);
+    if (list) list.push(inst); else groups.set(key, [inst]);
+  }
+  // 组的先后顺序沿用实例排序：先出现的组先装
+  const groupOrder = [...groups.entries()].sort(
+    (a, b) => Math.min(...a[1].map((i) => orderIndex.get(i.index) ?? 0))
+      - Math.min(...b[1].map((i) => orderIndex.get(i.index) ?? 0)),
+  );
+  const groupIndexOf = new Map<number, number>();
+  groupOrder.forEach(([, list], gi) => list.forEach((inst) => groupIndexOf.set(inst.index, gi)));
+
+  const doneIds: string[] = [];
+  groupOrder.forEach(([, list], gi) => {
+    const unit = doc.units.find((u) => u.id === list[0].unitId);
+    const vertexCount = unit && unit.path.kind === 'polyhedral-skeleton'
+      ? skeletonSpec(unit.path).vertices.length
+      : 0;
+    const ids = list.map((i) => i.id);
+    const centroid = centroidOf(list.flatMap((i) => [...i.points]));
+    const cam = cameraFor(centroid, radius);
+    const earlierGroups = new Set<number>();
+    const laterGroups = new Set<number>();
+    for (const inst of list) {
+      for (const partner of crossPartners.get(inst.index) ?? []) {
+        const pg = groupIndexOf.get(partner);
+        if (pg === undefined || pg === gi) continue;
+        if (pg < gi) earlierGroups.add(pg); else laterGroups.add(pg);
+      }
+    }
+    const label = `骨架 ${gi + 1}/${groupOrder.length}`;
+
+    push({
+      action: gi === 0 ? 'place' : 'thread',
+      title: `${label}：摆位`,
+      detail: [
+        `把 ${list.length} 条纸带按预览摆成一个骨架：山脊朝球外，两端折片先不压紧。`,
+        gi === 0
+          ? '这是第一个骨架，可以在桌面上先松散地扣好。'
+          : `依次把每条纸带从已完成的 ${earlierGroups.size} 个骨架的空隙里穿进去，`
+            + '穿的时候纸带只折 V 形、顶点不锁，否则穿不过去。',
+      ].join('\n'),
+      involvedInstanceIds: ids,
+      requiresInstanceIds: [...doneIds],
+      camera: cam,
+      explodeFactor: gi === 0 ? 0.15 : 0,
+      warnings: laterGroups.size > 0
+        ? [`还有 ${laterGroups.size} 个骨架要穿过本骨架，先不要把顶点压死。`]
+        : [],
+    });
+    push({
+      action: 'lock',
+      title: `${label}：顶点互锁`,
+      detail: `在 ${vertexCount} 个顶点上，把每条纸带的端头折片压进相邻纸带的 V 形槽里，`
+        + '三条纸带互相压住形成三角扣。四个顶点都锁好后骨架自己成形，不需要胶。',
+      involvedInstanceIds: ids,
+      requiresInstanceIds: [...doneIds],
+      camera: cam,
+      explodeFactor: 0,
+      warnings: [],
+    });
+    doneIds.push(...ids);
+  });
+}
+
+export interface FabricationBuildOptions {
+  /** 生成时间戳，测试中可注入以保证快照稳定 */
+  readonly now?: string;
+}
+
+export function buildFabricationPlan(
+  doc: PaperBallDocument,
+  model: DerivedModel,
+  options: FabricationBuildOptions = {},
+): FabricationPlan {
+  const warnings: string[] = [];
+  const errors: string[] = [];
+  const { pieces, bom } = buildTemplates(doc, model, warnings, errors);
+  const pages = packPages(doc, pieces);
+  const { steps, warnings: stepWarnings } = buildAssemblySteps(doc, model, bom);
+  warnings.push(...stepWarnings);
+
+  const diagnostics: Diagnostic[] = [...model.diagnostics];
+  const paper = PAPER_SIZES[doc.fabrication.paper];
+  const usableLength = Math.max(paper.widthMm, paper.heightMm) - 2 * doc.fabrication.pageMarginMm;
+  for (const piece of pieces) {
+    if (piece.lengthMm > usableLength + 1e-6) {
+      diagnostics.push({
+        code: 'template/overflow',
+        severity: 'error',
+        confidence: 'checked',
+        message: `模板片 ${piece.id} 长度 ${piece.lengthMm.toFixed(1)} mm 超过纸张可用长度 ${usableLength.toFixed(1)} mm`,
+      });
+    }
+    if (piece.widthMm < doc.fabrication.minStripWidthMm) {
+      diagnostics.push({
+        code: 'template/too-narrow',
+        severity: 'error',
+        confidence: 'checked',
+        message: `模板片 ${piece.id} 宽度低于材料下限`,
+      });
+    }
+  }
+  for (const e of errors) {
+    diagnostics.push({
+      code: 'template/crease-overlap',
+      severity: 'error',
+      confidence: 'checked',
+      message: e,
+    });
+  }
+  // 同一条提示可能被每个模板组各推一次（例如节点配方的说明），只保留一份
+  for (const w of [...new Set(warnings)]) {
+    diagnostics.push({
+      code: 'fabrication/note',
+      severity: 'warning',
+      confidence: 'heuristic',
+      message: w,
+    });
+  }
+  if (doc.fabrication.measuredPrintScalePercent !== 100) {
+    diagnostics.push({
+      code: 'fabrication/print-scale',
+      severity: 'info',
+      confidence: 'checked',
+      message: `导出已按实测打印缩放 ${doc.fabrication.measuredPrintScalePercent}% 反向补偿`,
+    });
+  }
+
+  const counts = countBySeverity(diagnostics);
+  const level = resolveLevel(doc, model.geometryLevel, counts.error);
+
+  return {
+    designSnapshot: {
+      documentId: doc.id,
+      name: doc.name,
+      seed: doc.seed,
+      schemaVersion: doc.schemaVersion,
+      generatedAt: options.now ?? new Date().toISOString(),
+      carrier: doc.carrier.family,
+      instanceCount: model.instances.length,
+    },
+    validationSummary: {
+      level,
+      geometryLevel: model.geometryLevel,
+      errors: counts.error,
+      warnings: counts.warning,
+      claims: claimsFor(level),
+      caveats: [
+        '尺寸由同一份文档派生，3D、模板与 BOM 一致。',
+        '碰撞与净空使用中心线代理检查，不是网格窄相或物理仿真结果。',
+        '装配顺序可解释，但未证明任意设计一定存在装配路径。',
+      ],
+    },
+    materials: [{
+      id: 'material_main',
+      paper: doc.fabrication.paper,
+      thicknessMm: doc.fabrication.paperThicknessMm,
+      description: doc.fabrication.notes || '未记录纸张规格',
+    }],
+    billOfMaterials: bom,
+    pieces,
+    pages,
+    assemblySteps: steps,
+    diagnostics,
+  };
+}
+
+function resolveLevel(
+  doc: PaperBallDocument,
+  geometryLevel: ValidationLevel,
+  errorCount: number,
+): ValidationLevel {
+  if (geometryLevel === 'preview-only' || errorCount > 0) return 'preview-only';
+  if (doc.physicalVerification) return 'physical-verified';
+  return 'fabrication-candidate';
+}
+
+function claimsFor(level: ValidationLevel): string[] {
+  switch (level) {
+    case 'preview-only':
+      return ['拓扑可生成', '存在未解决的错误，导出仅供参考'];
+    case 'geometry-checked':
+      return ['尺寸、闭合、交叉与静态净空检查通过'];
+    case 'fabrication-candidate':
+      return ['模板可排版', '装配依赖可解释', '启发式检查通过'];
+    case 'physical-verified':
+      return ['该纸张与尺寸版本已实物制作并记录'];
+  }
+}

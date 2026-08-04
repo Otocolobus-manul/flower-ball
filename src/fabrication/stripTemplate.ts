@@ -1,0 +1,298 @@
+/**
+ * 纸带模板展开（02-algorithms.md §10.2）。
+ *
+ * 闭合正多边形纸带用「镜面平折」制作：在与纸带轴成 θ/2 的斜线上做 180° 平折，
+ * 纸带方向即转过外角 θ，整条纸带仍保持在同一平面内。
+ * 因为每次平折都会把纸带翻面，模板中斜线角度与山谷折必须交替；
+ * 折数为奇数时首尾异面，这一点会作为提示写进步骤，不做静默处理。
+ *
+ * 除了拐角的斜折线，纸带还有一条贯穿全长的**中心折线**：纸带折成 V 形截面，
+ * 交叉处靠折向让开对方（见 `src/kernel/vfold.ts`）。这条折线在纸上是一条直线，
+ * 但每次平折都会翻面，所以画在模板上的山/谷标记逐段交替。
+ * 具体折向（V 口朝内还是朝外）是逐实例的装配信息，写在装配步骤里，模板保持通用。
+ */
+
+export interface StripCrease {
+  /** 沿纸带的位置（mm，从纸带起点算） */
+  readonly atMm: number;
+  /** 折线与纸带轴的夹角（弧度，含符号） */
+  readonly angleRad: number;
+  readonly mountain: boolean;
+  /** 对应的 3D 路径顶点索引 */
+  readonly cornerIndex: number;
+}
+
+export interface StripPiece {
+  /** 该片在整条纸带上的起点位置 */
+  readonly startMm: number;
+  readonly lengthMm: number;
+  readonly creases: readonly StripCrease[];
+  /** 片尾是否是与下一片搭接的拼接区 */
+  readonly spliceTailMm: number;
+  /** 片头是否是与上一片搭接的拼接区 */
+  readonly spliceHeadMm: number;
+  /** 片尾是否是闭环胶粘搭接区 */
+  readonly glueTailMm: number;
+}
+
+/** 中心折线的一段。山/谷在每个拐角处交替，因为平折会把纸带翻面。 */
+export interface SpineSpan {
+  readonly fromMm: number;
+  readonly toMm: number;
+  readonly mountain: boolean;
+}
+
+export interface StripLayoutInput {
+  readonly segmentLengthsMm: readonly number[];
+  readonly turnAnglesRad: readonly number[];
+  readonly widthMm: number;
+  readonly glueTabMm: number;
+  readonly foldAllowanceMm: number;
+  readonly spliceTabMm: number;
+  readonly maxPieceLengthMm: number;
+  /**
+   * 闭合回路（默认）首尾用胶粘搭接；开口纸带（骨架棱）两端是折片，
+   * 折线在 `endTab` 里给出，没有胶粘区。
+   */
+  readonly closed?: boolean;
+  readonly endTab?: {
+    readonly lengthMm: number;
+    /** 折片折线与纸带轴的夹角（弧度） */
+    readonly creaseAngleRad: number;
+  };
+}
+
+export interface StripLayout {
+  readonly totalLengthMm: number;
+  readonly creases: readonly StripCrease[];
+  /** 贯穿全长的中心折线（V 折），按拐角切分成交替的山/谷段 */
+  readonly spine: readonly SpineSpan[];
+  readonly pieces: readonly StripPiece[];
+  readonly warnings: readonly string[];
+  /**
+   * 阻断性问题：模板在几何上折不出来（例如相邻折线在纸带内相交）。
+   * 与 warnings 分开，因为它必须阻止设计升到 fabrication-candidate。
+   */
+  readonly errors: readonly string[];
+  /** 折数为奇数：首尾异面 */
+  readonly endsOnOppositeFace: boolean;
+}
+
+export function buildStripLayout(input: StripLayoutInput): StripLayout {
+  if (input.closed === false) return buildOpenStripLayout(input);
+  const { segmentLengthsMm: seg, turnAnglesRad: turns, widthMm, glueTabMm, foldAllowanceMm } = input;
+  if (seg.length !== turns.length) throw new Error('段长与拐角数不一致');
+  const warnings: string[] = [];
+
+  // 纸带从第 0 段中点起始，让胶粘搭接落在直线段上
+  const creases: StripCrease[] = [];
+  let pos = seg[0] / 2;
+  for (let k = 0; k < turns.length; k++) {
+    const sign = k % 2 === 0 ? 1 : -1;
+    creases.push({
+      atMm: pos,
+      angleRad: sign * (turns[k] / 2),
+      mountain: k % 2 === 0,
+      cornerIndex: k,
+    });
+    pos += (seg[(k + 1) % seg.length] ?? seg[0]) + foldAllowanceMm;
+  }
+  const perimeter = seg.reduce((a, b) => a + b, 0);
+  const totalLengthMm = perimeter + foldAllowanceMm * turns.length + glueTabMm;
+
+  // 相邻折线在纸带内不能相交：两条折线各自占用 (w/2)/tan(γ) 的轴向跨度，
+  // 两者之和必须小于它们之间的边长，否则这个角折不出来。
+  const errors: string[] = [];
+  let worst: { corner: number; needMm: number; haveMm: number } | null = null;
+  for (let k = 0; k < creases.length; k++) {
+    const next = creases[(k + 1) % creases.length];
+    const half = (a: StripCrease): number => widthMm / 2 / Math.tan(Math.abs(a.angleRad));
+    const needMm = half(creases[k]) + half(next);
+    const haveMm = seg[(k + 1) % seg.length] ?? 0;
+    if (needMm > haveMm && (!worst || needMm - haveMm > worst.needMm - worst.haveMm)) {
+      worst = { corner: k, needMm, haveMm };
+    }
+  }
+  if (worst) {
+    errors.push(
+      `折线在纸带内相交：第 ${worst.corner + 1} 个折角与下一个折角之间需要 ${worst.needMm.toFixed(1)} mm，`
+      + `但该边只有 ${worst.haveMm.toFixed(1)} mm。请减小纸带宽度、增大边长或减少边数。`,
+    );
+  }
+
+  // 中心折线：一条直线，但每个拐角处翻面，所以标记逐段交替
+  const spine: SpineSpan[] = [];
+  let spineFrom = 0;
+  let mountain = true;
+  for (const crease of creases) {
+    if (crease.atMm > spineFrom) spine.push({ fromMm: spineFrom, toMm: crease.atMm, mountain });
+    spineFrom = crease.atMm;
+    mountain = !mountain;
+  }
+  if (totalLengthMm > spineFrom) spine.push({ fromMm: spineFrom, toMm: totalLengthMm, mountain });
+
+  const pieces = splitIntoPieces(totalLengthMm, creases, input, warnings);
+  return {
+    totalLengthMm,
+    creases,
+    spine,
+    pieces,
+    warnings,
+    errors,
+    endsOnOppositeFace: turns.length % 2 === 1,
+  };
+}
+
+/**
+ * 开口纸带（骨架棱）的展开。
+ *
+ * 形状是一条直纸带：`折片 + 棱长 + 折片`，中间一条贯穿全长的 V 折中心线，
+ * 两端各一条与轴成 γ 的折片折线。没有胶粘搭接区——闭合靠顶点处的折片互锁。
+ *
+ * 山/谷约定：模板画在纸带的**外面**（山脊那一面），中心线是山折；
+ * 两端折片朝 V 口一侧折（与两翼同向），因此同样标为山折。
+ * 这个约定是几何上自洽的选择，不是实物验证过的结论，
+ * 制作方案里会把它作为需要首件确认的事项写出来。
+ */
+function buildOpenStripLayout(input: StripLayoutInput): StripLayout {
+  const {
+    segmentLengthsMm: seg, turnAnglesRad: turns, widthMm, foldAllowanceMm, endTab,
+  } = input;
+  if (seg.length === 0) throw new Error('开口纸带至少要有一段');
+  if (turns.length !== seg.length - 1) throw new Error('开口纸带的拐角数必须比段数少一个');
+  if (!endTab) throw new Error('开口纸带必须给出端头折片规格');
+  const warnings: string[] = [];
+  const errors: string[] = [];
+
+  const creases: StripCrease[] = [];
+  let pos = endTab.lengthMm;
+  creases.push({ atMm: pos, angleRad: endTab.creaseAngleRad, mountain: true, cornerIndex: -1 });
+  for (let k = 0; k < turns.length; k++) {
+    pos += seg[k] + foldAllowanceMm;
+    creases.push({
+      atMm: pos,
+      angleRad: (k % 2 === 0 ? 1 : -1) * (turns[k] / 2),
+      mountain: k % 2 === 0,
+      cornerIndex: k,
+    });
+  }
+  pos += seg[seg.length - 1];
+  creases.push({ atMm: pos, angleRad: endTab.creaseAngleRad, mountain: true, cornerIndex: -1 });
+  const totalLengthMm = pos + endTab.lengthMm;
+
+  // 折片折线与相邻折线不能在纸带内相交
+  const span = (angleRad: number): number => widthMm / 2 / Math.tan(Math.abs(angleRad));
+  for (let k = 0; k + 1 < creases.length; k++) {
+    const need = span(creases[k].angleRad) + span(creases[k + 1].angleRad);
+    const have = creases[k + 1].atMm - creases[k].atMm;
+    if (need > have) {
+      errors.push(
+        `折线在纸带内相交：第 ${k + 1} 与第 ${k + 2} 条折线之间需要 ${need.toFixed(1)} mm，`
+        + `实际只有 ${have.toFixed(1)} mm。请减小纸带宽度或增大棱长。`,
+      );
+      break;
+    }
+  }
+  const minTab = span(endTab.creaseAngleRad);
+  if (endTab.lengthMm < minTab) {
+    errors.push(
+      `端头折片 ${endTab.lengthMm} mm 短于折线自身占用的 ${minTab.toFixed(1)} mm，折片折不出来。`,
+    );
+  }
+
+  const spine: SpineSpan[] = [];
+  let spineFrom = 0;
+  let mountain = true;
+  // 只有镜面平折（拐角）会翻面；端头折片是把纸折向自身，不改变正反面
+  for (const crease of creases) {
+    if (crease.cornerIndex < 0) continue;
+    if (crease.atMm > spineFrom) spine.push({ fromMm: spineFrom, toMm: crease.atMm, mountain });
+    spineFrom = crease.atMm;
+    mountain = !mountain;
+  }
+  if (totalLengthMm > spineFrom) spine.push({ fromMm: spineFrom, toMm: totalLengthMm, mountain });
+
+  const pieces = splitIntoPieces(totalLengthMm, creases, { ...input, glueTabMm: 0 }, warnings);
+  return {
+    totalLengthMm,
+    creases,
+    spine,
+    pieces,
+    warnings,
+    errors,
+    endsOnOppositeFace: turns.length % 2 === 1,
+  };
+}
+
+function splitIntoPieces(
+  totalLengthMm: number,
+  creases: readonly StripCrease[],
+  input: StripLayoutInput,
+  warnings: string[],
+): StripPiece[] {
+  const { maxPieceLengthMm, spliceTabMm, widthMm, glueTabMm } = input;
+  if (totalLengthMm <= maxPieceLengthMm) {
+    return [{
+      startMm: 0, lengthMm: totalLengthMm, creases: [...creases],
+      spliceHeadMm: 0, spliceTailMm: 0, glueTailMm: glueTabMm,
+    }];
+  }
+
+  const pieces: StripPiece[] = [];
+  let start = 0;
+  let guard = 0;
+  while (start < totalLengthMm - 1e-6) {
+    guard += 1;
+    if (guard > 64) {
+      warnings.push('模板分割超过 64 片，请缩小尺寸或换更大纸张');
+      break;
+    }
+    const remaining = totalLengthMm - start;
+    if (remaining <= maxPieceLengthMm) {
+      pieces.push({
+        startMm: start,
+        lengthMm: remaining,
+        creases: creases.filter((c) => c.atMm >= start && c.atMm <= totalLengthMm),
+        spliceHeadMm: pieces.length > 0 ? spliceTabMm : 0,
+        spliceTailMm: 0,
+        glueTailMm: glueTabMm,
+      });
+      break;
+    }
+    // 拼接区必须落在直线段上：把切点从折线处让开至少一个纸带宽度
+    let cut = start + maxPieceLengthMm;
+    for (let i = 0; i < 32; i++) {
+      const clash = creases.find((c) => Math.abs(c.atMm - cut) < widthMm * 1.5 || (cut - spliceTabMm < c.atMm && c.atMm < cut));
+      if (!clash) break;
+      cut = clash.atMm - widthMm * 1.5;
+    }
+    if (cut <= start + spliceTabMm + widthMm) {
+      warnings.push('找不到合法的分割位置：折角过密或纸张过小');
+      cut = start + maxPieceLengthMm;
+    }
+    pieces.push({
+      startMm: start,
+      lengthMm: cut - start,
+      creases: creases.filter((c) => c.atMm >= start && c.atMm <= cut),
+      spliceHeadMm: pieces.length > 0 ? spliceTabMm : 0,
+      spliceTailMm: spliceTabMm,
+      glueTailMm: 0,
+    });
+    start = cut - spliceTabMm;
+  }
+  if (pieces.length > 1) {
+    warnings.push(`纸带长度 ${totalLengthMm.toFixed(0)} mm 超过纸张可用长度，已分成 ${pieces.length} 片并加拼接搭接区`);
+  }
+  return pieces;
+}
+
+/** 折线在矩形纸带内的两个端点（y = 0 与 y = width） */
+export function creaseEndpoints(
+  crease: StripCrease,
+  pieceStartMm: number,
+  widthMm: number,
+): { from: readonly [number, number]; to: readonly [number, number] } {
+  const cx = crease.atMm - pieceStartMm;
+  const dx = widthMm / 2 / Math.tan(crease.angleRad);
+  return { from: [cx - dx, 0], to: [cx + dx, widthMm] };
+}

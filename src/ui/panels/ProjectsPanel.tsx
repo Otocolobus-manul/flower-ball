@@ -1,0 +1,116 @@
+import { useEffect, useState } from 'react';
+import {
+  deleteProject, isStorageAvailable, listProjects, loadProject, type ProjectSummary,
+} from '../../storage/projects.ts';
+import {
+  createDefaultDocument, createFitDocument, documentFromJson, documentToJson,
+} from '../../domain/document.ts';
+import { downloadText, pickTextFile, slugify } from '../../storage/files.ts';
+import { replaceDocument, saveCurrentProject, setStatus, useAppState } from '../store.ts';
+
+export function ProjectsPanel(): JSX.Element {
+  const doc = useAppState((s) => s.doc);
+  const dirty = useAppState((s) => s.dirty);
+  const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [error, setError] = useState<string | null>(null);
+
+  const refresh = (): void => {
+    if (!isStorageAvailable()) {
+      setError('当前浏览器不支持 IndexedDB，项目无法保存在本地。可以改用 JSON 导入导出。');
+      return;
+    }
+    listProjects().then(setProjects).catch((e) => setError(String(e)));
+  };
+
+  useEffect(refresh, []);
+
+  return (
+    <div className="panel-scroll">
+      <div className="panel-section">
+        <h3>本地项目</h3>
+        <p className="section-note">
+          local-first：无需账户与服务端，项目保存在浏览器 IndexedDB，并支持 JSON 导入导出（ADR-004）。
+        </p>
+        <div className="button-row wrap">
+          <button
+            type="button"
+            className="primary"
+            onClick={() => { void saveCurrentProject().then(refresh); }}
+          >
+            {dirty ? '保存当前项目 *' : '保存当前项目'}
+          </button>
+          <button
+            type="button"
+            onClick={() => replaceDocument(createDefaultDocument(`seed-${Date.now().toString(36)}`), '新建项目')}
+          >
+            新建（五边形框花球）
+          </button>
+          <button
+            type="button"
+            onClick={() => replaceDocument(createFitDocument(`fit-${Date.now().toString(36)}`), '新建 FIT')}
+            title="五个互穿四面体：30 条直纸带，顶点靠端头折片互锁"
+          >
+            新建（五个互穿四面体）
+          </button>
+          <button
+            type="button"
+            onClick={() => downloadText(`${slugify(doc.name)}.paperball.json`, documentToJson(doc), 'application/json')}
+          >
+            导出 JSON
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              void pickTextFile().then((text) => {
+                if (!text) return;
+                try {
+                  replaceDocument(documentFromJson(text), '导入 JSON');
+                } catch (e) {
+                  setStatus(`导入失败：${e instanceof Error ? e.message : String(e)}`);
+                }
+              });
+            }}
+          >
+            导入 JSON
+          </button>
+        </div>
+        {error && <div className="alert warning">{error}</div>}
+      </div>
+
+      <div className="panel-section">
+        <h3>已保存（{projects.length}）</h3>
+        {projects.length === 0 && <p className="hint">还没有保存过项目。</p>}
+        <div className="project-list">
+          {projects.map((p) => (
+            <div className={`project${p.id === doc.id ? ' current' : ''}`} key={p.id}>
+              <div>
+                <strong>{p.name}</strong>
+                <code>{p.id}</code>
+                <span>{new Date(p.updatedAt).toLocaleString()} · schema {p.schemaVersion}</span>
+              </div>
+              <div className="button-row">
+                <button
+                  type="button"
+                  onClick={() => {
+                    void loadProject(p.id).then((loaded) => {
+                      if (loaded) replaceDocument(loaded, `打开 ${loaded.name}`);
+                    });
+                  }}
+                >
+                  打开
+                </button>
+                <button
+                  type="button"
+                  className="ghost"
+                  onClick={() => { void deleteProject(p.id).then(refresh); }}
+                >
+                  删除
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
