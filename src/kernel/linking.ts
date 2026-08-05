@@ -112,13 +112,13 @@ export function linkingNumber(
 }
 
 export interface LinkingSpectrum {
-  /** `lk` 值 → 出现的分量对数，按 lk 升序 */
+  /** `lk` 值 → 出现的分量对数，按 lk 升序。直方图统计**全部**分量对，不看捆。 */
   readonly histogram: readonly (readonly [number, number])[];
-  /** 每个分量与多少个别的分量 lk ≠ 0 */
+  /** 每个分量与多少个**捆外**分量 lk ≠ 0（不分捆时就是「别的分量」） */
   readonly linkedCount: readonly number[];
   /** 存在至少一处中心线相交（多投影不一致） */
   readonly degenerate: boolean;
-  /** 所有分量都至少与一个别的分量互锁 */
+  /** 所有分量都至少与一个捆外分量互锁 */
   readonly allLinked: boolean;
 }
 
@@ -127,13 +127,33 @@ export interface LinkingSpectrum {
  * 因此这里直接做 O(n²) 的全对计算，不引入 broad phase。
  *
  * 一发现退化就立刻返回：调用方（形状搜索）只需要「这个构型能不能要」这一位信息。
+ *
+ * ### 捆（bundle）
+ *
+ * `bundleKeys[i]` 把回路分组：**同一根锚点轴上的一摞同心层属于同一个捆**
+ * （06-form-space.md §12）。一摞平行框是互相套着的，`lk` 恒为 0，
+ * 但那不构成「它没锁进这个复合体」的证据——套在一起本来就算不出非零 lk。
+ *
+ * 因此判据放宽的**只有**捆内那一档：`linkedCount` 与 `allLinked` 只统计
+ * **跨捆**的非零 lk，于是「每条回路都必须真的锁进这个复合体里」这条要求原样保留——
+ * 一条谁也锁不住的浮层仍然会让 `allLinked` 为假。
+ *
+ * **它到目前为止没有救回任何构型。** 加这条时的预期是不分捆会把堆叠整片判死；
+ * 实测 368 个堆叠点（vertices/p3 与 faces/p5，k = 2 和 3）两种算法逐点同结论，
+ * 由 `stack.test.ts` 固化。留着是因为语义上对——捆内的 0 不该被读成否定证据——
+ * 不是因为它解锁了什么。真正挡住堆叠的是另一条判据把平行段误判成贴角。
+ *
+ * 不传 `bundleKeys` 时每条回路自成一捆，结果与旧实现逐字相同。
  */
 export function linkingSpectrum(
   loops: readonly (readonly Vec3[])[],
   directions: readonly Vec3[] = DEFAULT_PROJECTION_DIRECTIONS,
+  bundleKeys?: readonly string[],
 ): LinkingSpectrum {
   const counts = new Map<number, number>();
   const linkedCount = new Array<number>(loops.length).fill(0);
+  // 缺省：每条回路自成一捆，于是「捆外」就是「别的分量」
+  const bundleOf = (i: number): string => bundleKeys?.[i] ?? `#${i}`;
   for (let i = 0; i < loops.length; i++) {
     for (let j = i + 1; j < loops.length; j++) {
       const { value, degenerate } = linkingNumber(loops[i], loops[j], directions);
@@ -141,7 +161,7 @@ export function linkingSpectrum(
         return { histogram: [], linkedCount, degenerate: true, allLinked: false };
       }
       counts.set(value, (counts.get(value) ?? 0) + 1);
-      if (value !== 0) {
+      if (value !== 0 && bundleOf(i) !== bundleOf(j)) {
         linkedCount[i] += 1;
         linkedCount[j] += 1;
       }

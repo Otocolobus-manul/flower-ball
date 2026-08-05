@@ -23,7 +23,9 @@ import { buildCarrier, type Carrier } from '../kernel/carriers.ts';
 import { buildModel, type DerivedModel } from '../kernel/build.ts';
 import { buildPlacements } from '../kernel/placement.ts';
 import { formatLinkingSpectrum, linkingSpectrum, type LinkingSpectrum } from '../kernel/linking.ts';
-import { closestPointsBetweenSegments, distance, length, type Vec3 } from '../kernel/math.ts';
+import {
+  closestPointsBetweenSegments, distance, dot, length, scale, sub, type Vec3,
+} from '../kernel/math.ts';
 import type { SymmetryGroupId } from '../kernel/symmetry.ts';
 import { touchDocument } from '../domain/document.ts';
 import { quantize } from '../domain/rng.ts';
@@ -119,6 +121,53 @@ export interface FormCoords {
   readonly phaseDeg: number;
   readonly sizeFactor: number;
   readonly distanceFactor: number;
+  /** 同心层堆叠。缺省（或 count = 1）时就是单层，与堆叠出现之前逐字相同。 */
+  readonly stack?: StackCoords;
+}
+
+/**
+ * 一摞同心层（06-form-space.md §12）：同一根锚点轴上叠 `count` 份单元，
+ * 层与层之间差一个固定的相位/轴距/缩放步长。
+ *
+ * 它是**单层结构的装饰**而不是一个新的结构坐标：`count = 1` 时退化回单层，
+ * 所以 L1 的结构枚举不变，堆叠由 L2 之后的二级细化（`searchStack`）去搜。
+ *
+ * 步长以 `(phaseDeg, distanceFactor, 1)` 为中心对称展开——`distanceStep` 因此是
+ * 「这摞层的中心」到球心的距离，而不是最内层的。否则调 `count` 会把整摞往外推，
+ * 已经调好的 `distanceFactor` 会跟着失效。
+ */
+export interface StackCoords {
+  /** 层数 k ≥ 1 */
+  readonly count: number;
+  /** 相邻层的相位差（度） */
+  readonly phaseStepDeg: number;
+  /** 相邻层的轴距差，与 `distanceFactor` 同单位（相对母体外接半径 R） */
+  readonly distanceStep: number;
+  /** 相邻层的缩放差（层缩放 = 1 + t·scaleStep，t 以中心层为 0） */
+  readonly scaleStep: number;
+}
+
+/** 一摞层里第 i 层的实际坐标。`t` 以中心层为 0，因此 k 为偶数时取半整数。 */
+export function stackLayerCoords(
+  coords: FormCoords,
+): readonly { readonly phaseDeg: number; readonly distanceFactor: number; readonly scale: number }[] {
+  const stack = coords.stack;
+  const count = Math.max(1, Math.round(stack?.count ?? 1));
+  const out: { phaseDeg: number; distanceFactor: number; scale: number }[] = [];
+  for (let i = 0; i < count; i++) {
+    const t = i - (count - 1) / 2;
+    out.push({
+      phaseDeg: coords.phaseDeg + t * (stack?.phaseStepDeg ?? 0),
+      distanceFactor: coords.distanceFactor + t * (stack?.distanceStep ?? 0),
+      scale: 1 + t * (stack?.scaleStep ?? 0),
+    });
+  }
+  return out;
+}
+
+/** 这份坐标要生成几层 */
+export function stackCount(coords: FormCoords): number {
+  return Math.max(1, Math.round(coords.stack?.count ?? 1));
 }
 
 /** 只由中心线得出的量：L2 的全部判据都建立在它上面 */
@@ -146,6 +195,46 @@ export interface CenterlineSample {
 /** 拐角保护带：最近点落在离段端点这么近的地方就不算「杆间距」 */
 export const CORNER_GUARD_MM = 1.5;
 
+/** 两段方向余弦超过它就按「平行」处理（见 `contactIsInterior`） */
+const PARALLEL_COS = 1 - 1e-6;
+
+/**
+ * 这处接触算不算「落在段内部」。
+ *
+ * 一般情况就是把拐角保护带套在最近点参数上。但**近乎平行的一对段**必须单独处理：
+ * 平行时最近点不唯一，`closestPointsBetweenSegments` 的分母退化，
+ * 它会返回 `ta = 0`——一个落在端点上的、纯属数值巧合的答案。
+ * 于是拐角判据会把这处接触判成「贴角」。
+ *
+ * 而堆叠出来的一摞平行框**处处**是平行段（相位步长为 0 时逐字平行），
+ * 它们之间的接触是整段对整段的平板间隙，恰恰是最正当的一种杆间距。
+ * 不区分的话，`stackPhaseStepDeg = 0` 的堆叠会被静默判死，
+ * 而理由会显示成一个与事实无关的「贴角」。
+ *
+ * 所以平行时改判**投影重叠**：两段在公共方向上的重叠区间长过两倍保护带，
+ * 就是货真价实的段内接触；只在端头擦一下（重叠为空或极短）才是拐角。
+ */
+function contactIsInterior(
+  a0: Vec3, a1: Vec3, b0: Vec3, b1: Vec3, ta: number, tb: number,
+): boolean {
+  const lenA = distance(a0, a1);
+  const lenB = distance(b0, b1);
+  if (lenA <= 0 || lenB <= 0) return false;
+
+  const dirA = scale(sub(a1, a0), 1 / lenA);
+  const dirB = scale(sub(b1, b0), 1 / lenB);
+  if (Math.abs(dot(dirA, dirB)) >= PARALLEL_COS) {
+    // b 的两端投影到 a 的参数轴上，与 [0, lenA] 求交
+    const s0 = dot(sub(b0, a0), dirA);
+    const s1 = dot(sub(b1, a0), dirA);
+    const lo = Math.max(0, Math.min(s0, s1));
+    const hi = Math.min(lenA, Math.max(s0, s1));
+    return hi - lo > 2 * CORNER_GUARD_MM;
+  }
+  return Math.min(ta, 1 - ta) * lenA > CORNER_GUARD_MM
+    && Math.min(tb, 1 - tb) * lenB > CORNER_GUARD_MM;
+}
+
 /**
  * 只跑布置、不建网格地取出中心线样本。
  * 这是 L2 的内循环，`buildModel` 的所有其余工作（纸带、V 折、模板）在这里都不做。
@@ -153,9 +242,13 @@ export const CORNER_GUARD_MM = 1.5;
 export function sampleCenterlines(doc: PaperBallDocument, carrier: Carrier): CenterlineSample {
   const { instances } = buildPlacements(doc, carrier);
   const loops = instances.map((i) => i.points);
-  const edgeLengthMm = loops.length > 0 && loops[0].length > 1
-    ? distance(loops[0][0], loops[0][1])
-    : 0;
+  // 堆叠时各层边长不同（层缩放），取**最长**的一条作为 gapRatio 的基准：
+  // 无量纲指标要偏保守，用最短边会把一摞层的可制作性算得比实际好。
+  // 单层时所有回路全等，这与旧写法（取 loops[0]）逐字相同。
+  let edgeLengthMm = 0;
+  for (const loop of loops) {
+    if (loop.length > 1) edgeLengthMm = Math.max(edgeLengthMm, distance(loop[0], loop[1]));
+  }
 
   let minGap = Infinity;
   let minAtInterior = false;
@@ -166,16 +259,13 @@ export function sampleCenterlines(doc: PaperBallDocument, carrier: Carrier): Cen
       for (let p = 0; p < a.length; p++) {
         const a0 = a[p];
         const a1 = a[(p + 1) % a.length];
-        const lenA = distance(a0, a1);
         for (let q = 0; q < b.length; q++) {
           const b0 = b[q];
           const b1 = b[(q + 1) % b.length];
           const c = closestPointsBetweenSegments(a0, a1, b0, b1);
           if (c.distance >= minGap) continue;
           minGap = c.distance;
-          const lenB = distance(b0, b1);
-          minAtInterior = Math.min(c.ta, 1 - c.ta) * lenA > CORNER_GUARD_MM
-            && Math.min(c.tb, 1 - c.tb) * lenB > CORNER_GUARD_MM;
+          minAtInterior = contactIsInterior(a0, a1, b0, b1, c.ta, c.tb);
         }
       }
     }
@@ -189,11 +279,53 @@ export function sampleCenterlines(doc: PaperBallDocument, carrier: Carrier): Cen
   };
 }
 
-/** 中心线闭合回路，供 lk 计算使用 */
-export function centerlineLoops(doc: PaperBallDocument, carrier: Carrier): Vec3[][] {
+/** 中心线闭合回路 + 它所属的捆，供 lk 计算使用 */
+export interface CenterlineLoop {
+  readonly points: Vec3[];
+  /** 见 `bundleKeyOf`：同一族、同一根锚点轴上的一摞同心层共用一个捆标识 */
+  readonly bundleKey: string;
+}
+
+/**
+ * 捆标识的方向量化步长。取到 1e-4 是因为它只需要分开**不同的锚点轴**
+ * （十二面体上最近的两根轴也差得远），而同一摞层之间的浮点差在 1e-15 量级。
+ */
+const AXIS_STEP = 1e-4;
+
+/**
+ * 捆 = 同一族里、同一根锚点轴上的那一摞同心层。
+ *
+ * 轴直接从实例的纸面法向读：层变换只做「绕锚点法向旋转相位 → 沿它平移 → 等比缩放」
+ * （`placement.ts` 的 `layerRigid`），三者都保持这根轴不变，
+ * 所以同一摞层的 `planeNormal` 是同一个方向，不需要往 `UnitInstance` 里多记一个字段。
+ *
+ * **法向的符号必须保留。** 对映的两个锚点（顶点 v 与 −v）共线但方向相反，
+ * 它们是两摞各自独立的层，中间隔着整个球。按符号规范化会把它们并成一捆，
+ * 于是「一摞与对面那摞互锁」就不再算数——20 摞会缩成 10 捆，
+ * 而这个错误恰好不会让任何断言变红，只会让判据悄悄变松。
+ * 手性镜像不影响这里：平面框的局部法向是 `[0,0,1]`，`localNormal` 取反的是 y 分量。
+ */
+function bundleKeyOf(placementId: string, normal: Vec3): string {
+  const axis = normal.map((c) => Math.round(c / AXIS_STEP)).join(',');
+  return `${placementId}|${axis}`;
+}
+
+export function centerlineLoops(doc: PaperBallDocument, carrier: Carrier): CenterlineLoop[] {
   return buildPlacements(doc, carrier).instances
     .filter((i) => i.closed)
-    .map((i) => [...i.points]);
+    .map((i) => ({
+      points: [...i.points],
+      bundleKey: bundleKeyOf(i.placementId, i.planeNormal),
+    }));
+}
+
+/** `centerlineLoops` 的结果直接喂给 `linkingSpectrum` */
+export function linkingOfLoops(loops: readonly CenterlineLoop[]): LinkingSpectrum {
+  return linkingSpectrum(
+    loops.map((l) => l.points),
+    undefined,
+    loops.map((l) => l.bundleKey),
+  );
 }
 
 export interface ScanOptions {
@@ -233,16 +365,62 @@ export interface CoordsResult {
 }
 
 /**
+ * 这份坐标应当产生多少个实例。
+ *
+ * 一摞 k 层里每一层各自折叠成一份完整轨道，所以是 `轨道大小 × k`。
+ * 数不上说明某一层在这个坐标上退化了（例如 §4 的过心再折一半），
+ * 那就不再是同一个形状——与单层时「实例数不符即淘汰」是同一条判据。
+ */
+export function expectedInstanceCount(structure: FormStructure, coords: FormCoords): number {
+  return (structure.folded ? structure.anchorCount : 60) * stackCount(coords);
+}
+
+/**
+ * 把 L2 的四条判据打包成一个可复用的评估器：`searchCoords`（单层粗扫）与
+ * `searchStack`（堆叠二级细化）共用它，判据因此只有一份定义。
+ */
+function coordsEvaluator(
+  base: PaperBallDocument,
+  structure: FormStructure,
+  carrier: Carrier,
+  anchorFilter: readonly number[],
+) {
+  const docOf = (coords: FormCoords): PaperBallDocument =>
+    formDocument(base, structure, coords, base.units[0]?.strip.widthMm ?? 5.5, anchorFilter);
+  return {
+    docOf,
+    /** 判据 1、2：只用中心线，不算 lk */
+    sample(coords: FormCoords): CenterlineSample | null {
+      const sample = sampleCenterlines(docOf(coords), carrier);
+      // 实例数不符：要么轨道没折叠，要么过心相位下又折了一半——都是别的形状
+      if (sample.instanceCount !== expectedInstanceCount(structure, coords)) return null;
+      if (!Number.isFinite(sample.minGapMm) || sample.minGapMm <= 0) return null;
+      // 最紧一处贴在拐角上：纸带在那里贴死，标称间距再大也做不出来
+      if (!sample.minAtInterior) return null;
+      return sample;
+    },
+    /** 判据 3、4：中心线不相交，且每条回路都锁进了捆外 */
+    linking(coords: FormCoords): LinkingSpectrum | null {
+      const spectrum = linkingOfLoops(centerlineLoops(docOf(coords), carrier));
+      return spectrum.degenerate || !spectrum.allLinked ? null : spectrum;
+    },
+  };
+}
+
+/**
  * L2：在一个结构里求连续坐标。
  *
  * 判据（§8）：
  * 1. 实例数等于结构预期（折叠了的轨道不能因为退化相位再折一次，否则不是同一个形状）；
  * 2. 最紧一处落在段内部（不是贴角，§5.3 最后一条）；
  * 3. 中心线不相交——由**多投影 lk 一致性**判定，比净空检查便宜；
- * 4. 每个分量至少与一个别的分量 lk ≠ 0（真的互锁，不是套在外面）。
+ * 4. 每条回路至少与一条**捆外**回路 lk ≠ 0（真的互锁，不是套在外面）。
  *
  * 目标函数是 `最小杆间距 / 边长`：它同时决定纸带最大宽度和球的最小尺寸（§5.2）。
  * 返回 `null` 表示这个结构在给定域里没有可行点。
+ *
+ * 这一层**只搜单层**（k = 1）。堆叠是单层结构的装饰，由 `searchStack` 在
+ * 本函数给出的代表点上做二级细化——理由与代价见 `searchStack` 的注释。
  */
 export function searchCoords(
   base: PaperBallDocument,
@@ -251,7 +429,6 @@ export function searchCoords(
 ): CoordsResult | null {
   const opt = { ...DEFAULT_SCAN, ...options };
   const carrier = buildCarrier(base.carrier.family, base.carrier.circumradiusMm);
-  const expected = structure.folded ? structure.anchorCount : 60;
 
   /**
    * L2 的内循环文档只用**一个**种子锚点。
@@ -260,19 +437,12 @@ export function searchCoords(
    * 「锚点数 × 群阶」双重循环缩成「1 × 群阶」，粗扫因此快一到两个数量级。
    * L3 用的是完整文档（空 filter），交付的文档不带这个优化。
    */
-  const scanDoc = (coords: FormCoords): PaperBallDocument =>
-    formDocument(base, structure, coords, base.units[0]?.strip.widthMm ?? 5.5, [0]);
+  const ev = coordsEvaluator(base, structure, carrier, [0]);
 
   let evaluated = 0;
   const evaluate = (coords: FormCoords): CenterlineSample | null => {
     evaluated += 1;
-    const sample = sampleCenterlines(scanDoc(coords), carrier);
-    // 实例数不符：要么轨道没折叠，要么过心相位下又折了一半——都是别的形状
-    if (sample.instanceCount !== expected) return null;
-    if (!Number.isFinite(sample.minGapMm) || sample.minGapMm <= 0) return null;
-    // 最紧一处贴在拐角上：纸带在那里贴死，标称间距再大也做不出来
-    if (!sample.minAtInterior) return null;
-    return sample;
+    return ev.sample(coords);
   };
 
   // ---- 粗扫 ----
@@ -294,14 +464,12 @@ export function searchCoords(
 
   // ---- lk 过滤：按 gapRatio 降序逐个算，第一个通过的就是粗扫最优 ----
   scanned.sort((a, b) => b.sample.gapRatio - a.sample.gapRatio);
-  const linkingOf = (coords: FormCoords): LinkingSpectrum =>
-    linkingSpectrum(centerlineLoops(scanDoc(coords), carrier));
   let best: CoordsResult | null = null;
   for (const entry of scanned.slice(0, opt.linkingBudget)) {
     if (options.shouldCancel?.()) break;
-    const linking = linkingOf(entry.coords);
-    // degenerate = 中心线相交；!allLinked = 有分量只是套在外面，不是这个复合体的一员
-    if (linking.degenerate || !linking.allLinked) continue;
+    // null = 中心线相交，或有回路只是套在外面、不是这个复合体的一员
+    const linking = ev.linking(entry.coords);
+    if (!linking) continue;
     best = { coords: entry.coords, sample: entry.sample, linking, evaluated };
     break;
   }
@@ -325,8 +493,8 @@ export function searchCoords(
     for (const coords of neighbours) {
       const sample = evaluate(coords);
       if (!sample || sample.gapRatio <= refined.sample.gapRatio) continue;
-      const linking = linkingOf(coords);
-      if (linking.degenerate || !linking.allLinked) continue;
+      const linking = ev.linking(coords);
+      if (!linking) continue;
       refined = { coords, sample, linking, evaluated };
     }
     stepPhase /= 2;
@@ -334,6 +502,122 @@ export function searchCoords(
     stepDist /= 2;
   }
   return { ...refined, evaluated };
+}
+
+export interface StackScanOptions {
+  /** 相位步长的采样数，覆盖 [0, 360/p / k) */
+  readonly phaseStepCount?: number;
+  /** 轴距步长的采样范围（相对母体外接半径 R）与采样数 */
+  readonly distanceStepRange?: readonly [number, number];
+  readonly distanceStepCount?: number;
+  /** 缩放步长的采样范围与采样数 */
+  readonly scaleStepRange?: readonly [number, number];
+  readonly scaleStepCount?: number;
+  readonly shouldCancel?: () => boolean;
+}
+
+const DEFAULT_STACK_SCAN: Required<Omit<StackScanOptions, 'shouldCancel'>> = {
+  phaseStepCount: 4,
+  distanceStepRange: [0.02, 0.20],
+  distanceStepCount: 5,
+  scaleStepRange: [-0.12, 0.12],
+  scaleStepCount: 5,
+};
+
+/**
+ * 堆叠的二级细化：在**一个已经成立的单层代表点**上，搜一摞同心层的
+ * `(k, Δφ, Δd, Δs)`（06-form-space.md §12）。
+ *
+ * **为什么是二级而不是并进 L2 的粗扫。** 粗扫现在是 6×8×8 = 384 个点、
+ * 每个结构约 2 秒；把四个堆叠坐标乘进去是 2 到 3 个数量级，整趟搜索会从十几秒
+ * 变成几个小时。而堆叠在几何上确实是单层结构的装饰——一摞层共用一根锚点轴，
+ * 跨捆的互锁关系由中心层决定，Δ 只在它周围挪动。
+ *
+ * **代价要说清楚**：这样只能找到「以某个可行单层点为中心的堆叠」，
+ * 找不到「单层不可行、但叠起来才成立」的构型。目前没有证据说后者存在，
+ * 但也没有证据说不存在——所以返回 `null` 的含义同样是
+ * 「在扫过的域里没找到」，不是「这个结构不能堆叠」。
+ *
+ * **层数 k 是输入而不是被优化的量。** 目标函数是 `最小杆间距 / 边长`，
+ * 而往一根轴上再插一层只会**减小**最小间距（新层与旧层之间又多了一对约束，
+ * 老的那些一个也没松开）。所以 k 在这个目标下是单调劣化的：
+ * 让搜索去优化它，它每次都会退回允许的最小值，永远给不出三层。
+ * 层数因此是设计意图——「我要一摞几层」——由调用方给定，
+ * 搜索只负责在**给定的 k 上**把 `(Δφ, Δd, Δs)` 摆到最松。
+ * `stackCostReport` 把这个代价按 k 列出来，供调用方权衡。
+ */
+export function searchStack(
+  base: PaperBallDocument,
+  structure: FormStructure,
+  center: FormCoords,
+  count: number,
+  options: StackScanOptions = {},
+): CoordsResult | null {
+  const opt = { ...DEFAULT_STACK_SCAN, ...options };
+  if (count < 2) return null;
+  const carrier = buildCarrier(base.carrier.family, base.carrier.circumradiusMm);
+  const ev = coordsEvaluator(base, structure, carrier, [0]);
+
+  let evaluated = 0;
+  let best: CoordsResult | null = null;
+  // 相位步长超过 周期/k 就绕回去了：第 k 层会与第 0 层重合，轨道再折一次，
+  // 实例数判据会淘汰它。所以域取到 周期/k 为止，而不是整个周期。
+  const phaseSpan = structure.phasePeriodDeg / count;
+  for (let pi = 0; pi < opt.phaseStepCount; pi++) {
+    if (options.shouldCancel?.()) return best;
+    const phaseStepDeg = (phaseSpan * pi) / opt.phaseStepCount;
+    for (let di = 0; di < opt.distanceStepCount; di++) {
+      const distanceStep = lerp1(
+        opt.distanceStepRange[0], opt.distanceStepRange[1], di, opt.distanceStepCount,
+      );
+      for (let zi = 0; zi < opt.scaleStepCount; zi++) {
+        const scaleStep = lerp1(
+          opt.scaleStepRange[0], opt.scaleStepRange[1], zi, opt.scaleStepCount,
+        );
+        const coords: FormCoords = {
+          ...center,
+          stack: { count, phaseStepDeg, distanceStep, scaleStep },
+        };
+        evaluated += 1;
+        const sample = ev.sample(coords);
+        if (!sample) continue;
+        if (best && sample.gapRatio <= best.sample.gapRatio) continue;
+        const linking = ev.linking(coords);
+        if (!linking) continue;
+        best = { coords, sample, linking, evaluated };
+      }
+    }
+  }
+  return best ? { ...best, evaluated } : null;
+}
+
+export interface StackCostRow {
+  readonly count: number;
+  /** 该层数下最松的一点；`null` 表示扫过的域里没找到 */
+  readonly result: CoordsResult | null;
+}
+
+/**
+ * 把「多叠一层要付多少间距」按 k 列出来。
+ *
+ * 这是 `searchStack` 的展示层：层数是设计意图，工具的职责是把代价摆出来，
+ * 而不是替用户选一个。第 0 行是 k = 1（输入的单层点本身），后面每行都是
+ * 在那个中心上搜到的最松堆叠。
+ */
+export function stackCostReport(
+  base: PaperBallDocument,
+  structure: FormStructure,
+  single: CoordsResult,
+  counts: readonly number[] = [2, 3, 4],
+  options: StackScanOptions = {},
+): StackCostRow[] {
+  return [
+    { count: 1, result: single },
+    ...counts.map((count) => ({
+      count,
+      result: searchStack(base, structure, single.coords, count, options),
+    })),
+  ];
 }
 
 // ---------------------------------------------------------------------------
@@ -389,10 +673,31 @@ export function formDocument(
     path: { kind: 'regular-polygon', sides: structure.sides, edgeLengthMm },
     strip: { ...baseUnit.strip, widthMm },
   };
+  // 一摞同心层：k = 1 时下面这个数组只有一项，与堆叠出现之前逐字相同
+  const layers = stackLayerCoords(coords).map((lc, i) => ({
+    id: `layer_${i}`,
+    unitId: unit.id,
+    // 层缩放是堆叠**唯一**需要用它的地方：一摞层共用同一份单元，
+    // 尺寸差只能落在这里。单层时它恒为 1，尺寸仍然只写在 edgeLengthMm 里，
+    // 「同一个边长有两种写法」的问题不会出现。
+    scale: lc.scale,
+    // d 是「单元平面到球心的距离 / R」，文档存的是相对锚点的偏移。
+    // 这两个值**不能**量化：§4 的额外折叠（12 个五边形过心并成 6 个）
+    // 要求单元平面精确过球心、相位精确落在对称值上。四舍五入 0.1 mm
+    // 就会把那个结构悄悄变成另一个结构——显示上的小数点由 UI 去截。
+    radialOffsetMm: lc.distanceFactor * R - anchorR,
+    phaseDeg: lc.phaseDeg,
+    handedness: 'right' as const,
+    // 一摞层逐层换色：不然堆叠在视口里是一坨同色的东西，看不出叠了几层
+    colorIndex: i,
+    colorPerGroup: false,
+  }));
+
+  const count = stackCount(coords);
   return {
     ...base,
-    id: `${base.id}_${structure.id.replace('/', '_')}`,
-    name: `${structure.label} · φ${coords.phaseDeg.toFixed(1)}°`,
+    id: `${base.id}_${structure.id.replace('/', '_')}${count > 1 ? `_x${count}` : ''}`,
+    name: `${structure.label}${count > 1 ? ` ×${count} 层` : ''} · φ${coords.phaseDeg.toFixed(1)}°`,
     createdAt: FIXED_TIMESTAMP,
     updatedAt: FIXED_TIMESTAMP,
     units: [unit],
@@ -403,20 +708,7 @@ export function formDocument(
       anchorDomain: structure.anchorDomain,
       symmetry: structure.symmetry,
       anchorFilter: [...anchorFilter],
-      layers: [{
-        id: 'layer_0',
-        unitId: unit.id,
-        scale: 1,
-        // d 是「单元平面到球心的距离 / R」，文档存的是相对锚点的偏移。
-        // 这两个值**不能**量化：§4 的额外折叠（12 个五边形过心并成 6 个）
-        // 要求单元平面精确过球心、相位精确落在对称值上。四舍五入 0.1 mm
-        // 就会把那个结构悄悄变成另一个结构——显示上的小数点由 UI 去截。
-        radialOffsetMm: coords.distanceFactor * R - anchorR,
-        phaseDeg: coords.phaseDeg,
-        handedness: 'right',
-        colorIndex: 0,
-        colorPerGroup: false,
-      }],
+      layers,
     }],
     weave: { ...base.weave, mode: 'none' },
     provenance: undefined,

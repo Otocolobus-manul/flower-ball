@@ -1,6 +1,6 @@
 import { NumberField, Section, SelectField } from '../components/Field.tsx';
 import {
-  activePlacement, applyDocument, selectInstance, selectPlacement, useAppState,
+  activeLayer, activePlacement, applyDocument, selectInstance, selectLayer, selectPlacement, useAppState,
 } from '../store.ts';
 import type {
   FramePath, Handedness, PaperBallDocument, PaperSize, PlacementProgram, SkeletonSolid, UnitProgram,
@@ -103,12 +103,42 @@ function withPlacement(
 function withLayer(
   doc: PaperBallDocument,
   index: number,
+  layerIndex: number,
   mutate: (layer: Layer) => Layer,
 ): PaperBallDocument {
   return withPlacement(doc, index, (p) => ({
     ...p,
-    layers: [mutate(p.layers[0]), ...p.layers.slice(1)],
+    layers: p.layers.map((l, i) => (i === layerIndex ? mutate(l) : l)),
   }));
+}
+
+/**
+ * 往当前族里再加一个同心层（06-form-space.md §12）。
+ *
+ * 新层复制选中的那层，然后沿径向推开一点、换一个色位——**不是**原样复制：
+ * 两层完全重合在几何上是退化的（中心线距离 0），轨道去重会把它们并掉，
+ * 加了层却什么都没发生，比报错还难查。推开的量取纸带宽的两倍，
+ * 足够让新层在视口里看得见，剩下的交给用户调。
+ */
+function addLayer(doc: PaperBallDocument, index: number, from: Layer): PaperBallDocument {
+  const unit = doc.units.find((u) => u.id === from.unitId);
+  const nudge = unit ? unit.strip.widthMm * 2 : 10;
+  return withPlacement(doc, index, (p) => ({
+    ...p,
+    layers: [...p.layers, {
+      ...from,
+      id: newId('layer'),
+      radialOffsetMm: from.radialOffsetMm + nudge,
+      colorIndex: (from.colorIndex + 1) % Math.max(1, doc.palette.length),
+    }],
+  }));
+}
+
+/** 删层。最后一层不能删——一个没有层的族不会产生任何实例，只会是一条死数据。 */
+function removeLayer(doc: PaperBallDocument, index: number, layerIndex: number): PaperBallDocument {
+  return withPlacement(doc, index, (p) => (p.layers.length <= 1
+    ? p
+    : { ...p, layers: p.layers.filter((_, i) => i !== layerIndex) }));
 }
 
 /**
@@ -173,9 +203,11 @@ export function DesignPanel(): JSX.Element {
   const model = useAppState((s) => s.model);
   const selectedInstanceId = useAppState((s) => s.selectedInstanceId);
   const selectedPlacementId = useAppState((s) => s.selectedPlacementId);
+  const selectedLayerId = useAppState((s) => s.selectedLayerId);
   const placementIndex = activePlacement(doc, selectedPlacementId);
   const placement = doc.placements[placementIndex];
-  const layer = placement.layers[0];
+  const layerIndex = activeLayer(placement, selectedLayerId);
+  const layer = placement.layers[layerIndex];
   const unit = doc.units.find((u) => u.id === layer.unitId) ?? doc.units[0];
   const multiFamily = doc.placements.length > 1;
   const familyLinks = model?.compound.links ?? [];
@@ -600,6 +632,49 @@ export function DesignPanel(): JSX.Element {
             '修改对称群',
           )}
         />
+        <div className="button-row wrap">
+          {placement.layers.map((l, i) => (
+            <button
+              type="button"
+              key={l.id}
+              className={i === layerIndex ? 'primary' : ''}
+              onClick={() => selectLayer(l.id)}
+            >
+              {`层 ${i + 1}`}
+            </button>
+          ))}
+        </div>
+        <div className="button-row wrap">
+          <button
+            type="button"
+            onClick={() => applyDocument(
+              (d) => addLayer(d, placementIndex, d.placements[placementIndex].layers[layerIndex]),
+              '新增同心层',
+            )}
+          >
+            新增同心层
+          </button>
+          <button
+            type="button"
+            className="ghost"
+            disabled={placement.layers.length <= 1}
+            onClick={() => {
+              selectLayer(null);
+              applyDocument((d) => removeLayer(d, placementIndex, layerIndex), '删除同心层');
+            }}
+          >
+            删除本层
+          </button>
+        </div>
+        {placement.layers.length > 1 && (
+          <p className="hint">
+            {`这一族在每根锚点轴上叠了 ${placement.layers.length} 层，`
+              + `共 ${anchorCount * placement.layers.length} 个实例。`
+              + '一摞层是互相套着的，它们之间 lk 恒为 0——诊断面板判「互锁」时'
+              + '看的是每层与**捆外**单元的关系，不是同一摞内部的。'
+              + '注意每多一层最小杆间距只会变小，球因此要做得更大。'}
+          </p>
+        )}
         <NumberField
           label="相位"
           unit="°"
@@ -609,7 +684,7 @@ export function DesignPanel(): JSX.Element {
           step={0.5}
           hint={`绕锚点轴旋转，周期 360/${frameOrder}（单元的旋转对称阶）= ${phasePeriodDeg.toFixed(1)}°；`
             + '同一尺寸下相位相反的两个点是互为镜像的两个形状，不是同一形状的微调'}
-          onChange={(v) => applyDocument((d) => withLayer(d, placementIndex, (l) => ({ ...l, phaseDeg: v })), '修改相位')}
+          onChange={(v) => applyDocument((d) => withLayer(d, placementIndex, layerIndex, (l) => ({ ...l, phaseDeg: v })), '修改相位')}
         />
         <NumberField
           label="径向偏移"
@@ -618,7 +693,7 @@ export function DesignPanel(): JSX.Element {
           min={-30}
           max={40}
           step={0.5}
-          onChange={(v) => applyDocument((d) => withLayer(d, placementIndex, (l) => ({ ...l, radialOffsetMm: v })), '修改径向偏移')}
+          onChange={(v) => applyDocument((d) => withLayer(d, placementIndex, layerIndex, (l) => ({ ...l, radialOffsetMm: v })), '修改径向偏移')}
         />
         <NumberField
           label="层缩放"
@@ -627,7 +702,7 @@ export function DesignPanel(): JSX.Element {
           max={1.8}
           step={0.01}
           hint="只缩放路径；纸带宽度是材料属性，不随之缩放"
-          onChange={(v) => applyDocument((d) => withLayer(d, placementIndex, (l) => ({ ...l, scale: v })), '修改层缩放')}
+          onChange={(v) => applyDocument((d) => withLayer(d, placementIndex, layerIndex, (l) => ({ ...l, scale: v })), '修改层缩放')}
         />
         <SelectField
           label="手性"
@@ -636,7 +711,7 @@ export function DesignPanel(): JSX.Element {
             { value: 'right' as Handedness, label: '右手' },
             { value: 'left' as Handedness, label: '左手（镜像）' },
           ]}
-          onChange={(handedness) => applyDocument((d) => withLayer(d, placementIndex, (l) => ({ ...l, handedness })), '修改手性')}
+          onChange={(handedness) => applyDocument((d) => withLayer(d, placementIndex, layerIndex, (l) => ({ ...l, handedness })), '修改手性')}
         />
         <SelectField
           label="层配色（相对族级起点）"
@@ -645,7 +720,7 @@ export function DesignPanel(): JSX.Element {
             ? `实际色位 = 族级起点 #${placement.colorOffset} + 本层 #${layer.colorIndex}`
             : undefined}
           options={doc.palette.map((hex, i) => ({ value: i, label: `#${i} ${hex}` }))}
-          onChange={(colorIndex) => applyDocument((d) => withLayer(d, placementIndex, (l) => ({ ...l, colorIndex })), '修改配色')}
+          onChange={(colorIndex) => applyDocument((d) => withLayer(d, placementIndex, layerIndex, (l) => ({ ...l, colorIndex })), '修改配色')}
         />
       </Section>
 

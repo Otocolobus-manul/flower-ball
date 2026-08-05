@@ -4,7 +4,7 @@ import {
 } from '../../storage/projects.ts';
 import {
   createCompoundDocument, createDefaultDocument, createFitDocument, createRhombiDocument,
-  createSpikedDocument, documentFromJson, documentToJson,
+  createSpikedDocument, createStackedDocument, documentFromJson, documentToJson,
 } from '../../domain/document.ts';
 import { downloadText, pickTextFile, slugify } from '../../storage/files.ts';
 import { replaceDocument, saveCurrentProject, setStatus, useAppState } from '../store.ts';
@@ -73,6 +73,13 @@ export function ProjectsPanel(): JSX.Element {
             title="20 个尖角三角形：顶点交替落在内外两个半径上的简单闭合框，比默认花球还好折"
           >
             新建（二十个尖角三角形）
+          </button>
+          <button
+            type="button"
+            onClick={() => replaceDocument(createStackedDocument(`stacked-${Date.now().toString(36)}`), '新建堆叠')}
+            title="20 根三次轴上各叠三个三角形：同一族的多个同心层，把单层框中间那个大洞填上；代价是球要做到 R = 80 mm"
+          >
+            新建（二十摞三角形）
           </button>
           <button
             type="button"

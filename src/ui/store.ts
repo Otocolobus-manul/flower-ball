@@ -4,7 +4,7 @@
  */
 import { useSyncExternalStore } from 'react';
 import { createDefaultDocument, touchDocument } from '../domain/document.ts';
-import type { PaperBallDocument } from '../domain/types.ts';
+import type { PaperBallDocument, PlacementProgram } from '../domain/types.ts';
 import type { DerivedModel } from '../kernel/build.ts';
 import type { FabricationPlan } from '../fabrication/types.ts';
 import {
@@ -29,6 +29,8 @@ export interface AppState {
   readonly selectedInstanceId: string | null;
   /** 当前正在编辑的族（placement）。为 null 或已失效时回落到第一条。 */
   readonly selectedPlacementId: string | null;
+  /** 当前正在编辑的同心层。为 null 或已失效时回落到当前族的第一层。 */
+  readonly selectedLayerId: string | null;
   readonly candidates: readonly Candidate[];
   readonly generating: boolean;
   readonly searchJobId: string | null;
@@ -59,6 +61,7 @@ let state: AppState = {
   future: [],
   selectedInstanceId: null,
   selectedPlacementId: null,
+  selectedLayerId: null,
   candidates: [],
   generating: false,
   searchJobId: null,
@@ -171,6 +174,7 @@ export function replaceDocument(doc: PaperBallDocument, label: string): void {
     future: [],
     selectedInstanceId: null,
     selectedPlacementId: null,
+    selectedLayerId: null,
     activeStep: 0,
     dirty: true,
     status: label,
@@ -195,12 +199,23 @@ export function selectInstance(id: string | null): void {
 }
 
 export function selectPlacement(id: string | null): void {
-  emit({ selectedPlacementId: id });
+  // 换族时把层选择一并清掉：层 id 是族内的，留着只会指向另一族的层
+  emit({ selectedPlacementId: id, selectedLayerId: null });
+}
+
+export function selectLayer(id: string | null): void {
+  emit({ selectedLayerId: id });
 }
 
 /** 当前编辑的族。选中项失效（换文档、删族）时回落到第一条，永远返回一条有效的。 */
 export function activePlacement(doc: PaperBallDocument, selectedId: string | null): number {
   const index = doc.placements.findIndex((p) => p.id === selectedId);
+  return index >= 0 ? index : 0;
+}
+
+/** 当前编辑的同心层。选中项失效（换族、删层）时回落到第一层，永远返回一个有效下标。 */
+export function activeLayer(placement: PlacementProgram, selectedId: string | null): number {
+  const index = placement.layers.findIndex((l) => l.id === selectedId);
   return index >= 0 ? index : 0;
 }
 

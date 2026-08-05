@@ -423,6 +423,71 @@ export function createSpikedDocument(seed = 'spiked-001'): PaperBallDocument {
   };
 }
 
+/**
+ * 二十根三次轴上各叠三个三角形（06-form-space.md §12）。
+ *
+ * 参考照片里「多个三角形单元为一组、在临近方向上堆叠」的那一档：
+ * 单元还是 §5.3 里那个 20 三角形，但每根顶点轴上不是一片而是**一摞三片**，
+ * 层间差一个固定的相位 / 轴距 / 缩放。多出来的两层正是把单层框中间那个大洞填上的东西。
+ *
+ * 参数由 `searchStack` 在 R = 80 的单层代表点上搜出来后圆整
+ * （φ = 100°、s = 0.63、d = 0.93，Δφ = 10°、Δd = 0.20、Δs = 0.12），
+ * 圆整前后指标不变，`stack.test.ts` 对着完整管线复核。
+ *
+ * **它和组合预设是同一个教训**（§7.2）：堆叠不是「白送的丰富度」，
+ * 而是一个对尺寸提出新要求的形状。往一根轴上多插一层只会**减小**最小杆间距，
+ * 于是 R_min 从单层的 36 mm 涨到 66 mm——所以母体取 R = 80 mm，
+ * 缩回默认的 48 mm 的话 5.5 mm 的纸带就折不出来了。
+ */
+export function createStackedDocument(seed = 'stacked-001'): PaperBallDocument {
+  const now = new Date().toISOString();
+  const circumradiusMm = 80;
+  const base = createDefaultDocument(seed);
+  const baseUnit = base.units[0] as StripFrameUnit;
+  const unit: StripFrameUnit = {
+    ...baseUnit,
+    id: 'unit_stack_triangle',
+    label: '三角形纸带框',
+    path: { kind: 'regular-polygon', sides: 3, edgeLengthMm: 87 },
+    strip: { ...baseUnit.strip, widthMm: 5.5 },
+  };
+  // 层参数以中间那层为中心对称展开：调层数不会把整摞往外推。
+  // 顶点锚点的半径就是 R，所以 radialOffsetMm = (d − 1)·R。
+  const layers = [-1, 0, 1].map((t, i) => ({
+    id: `layer_stack_${i}`,
+    unitId: unit.id,
+    // 一摞层共用同一份单元，尺寸差只能落在层缩放上
+    scale: 1 + t * 0.12,
+    radialOffsetMm: (0.93 + t * 0.2 - 1) * circumradiusMm,
+    // 相位周期是 360/3 = 120°
+    phaseDeg: 100 + t * 10,
+    handedness: 'right' as const,
+    // 逐层换色：不然一摞层在视口里是一坨同色的东西，看不出叠了几层
+    colorIndex: i,
+    colorPerGroup: false,
+  }));
+  return {
+    ...base,
+    id: newId('design'),
+    name: '二十摞三角形（每摞三层）',
+    createdAt: now,
+    updatedAt: now,
+    carrier: { family: 'dodecahedron', circumradiusMm },
+    units: [unit],
+    placements: [{
+      id: 'placement_stack',
+      label: '三角形摞',
+      anchorDomain: 'vertices',
+      symmetry: 'icosahedral-rotation',
+      anchorFilter: [],
+      colorOffset: 0,
+      layers,
+    }],
+    // §6：复合体的上下关系是几何给定的
+    weave: { ...base.weave, mode: 'none' },
+  };
+}
+
 export function touchDocument(doc: PaperBallDocument): PaperBallDocument {
   return { ...doc, updatedAt: new Date().toISOString() };
 }
