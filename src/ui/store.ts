@@ -27,6 +27,8 @@ export interface AppState {
   readonly past: readonly PaperBallDocument[];
   readonly future: readonly PaperBallDocument[];
   readonly selectedInstanceId: string | null;
+  /** 当前正在编辑的族（placement）。为 null 或已失效时回落到第一条。 */
+  readonly selectedPlacementId: string | null;
   readonly candidates: readonly Candidate[];
   readonly generating: boolean;
   readonly searchJobId: string | null;
@@ -56,6 +58,7 @@ let state: AppState = {
   past: [],
   future: [],
   selectedInstanceId: null,
+  selectedPlacementId: null,
   candidates: [],
   generating: false,
   searchJobId: null,
@@ -167,6 +170,7 @@ export function replaceDocument(doc: PaperBallDocument, label: string): void {
     past: [...state.past, state.doc].slice(-HISTORY_LIMIT),
     future: [],
     selectedInstanceId: null,
+    selectedPlacementId: null,
     activeStep: 0,
     dirty: true,
     status: label,
@@ -190,6 +194,16 @@ export function selectInstance(id: string | null): void {
   emit({ selectedInstanceId: id });
 }
 
+export function selectPlacement(id: string | null): void {
+  emit({ selectedPlacementId: id });
+}
+
+/** 当前编辑的族。选中项失效（换文档、删族）时回落到第一条，永远返回一条有效的。 */
+export function activePlacement(doc: PaperBallDocument, selectedId: string | null): number {
+  const index = doc.placements.findIndex((p) => p.id === selectedId);
+  return index >= 0 ? index : 0;
+}
+
 export function setActiveStep(index: number): void {
   emit({ activeStep: index });
 }
@@ -198,9 +212,14 @@ export function setStatus(status: string): void {
   emit({ status });
 }
 
-/** 有界生成器只覆盖 strip-frame 的安全域（见 DEFAULT_SAFE_DOMAIN 注释） */
+/**
+ * 有界生成器只覆盖 strip-frame 的安全域（见 DEFAULT_SAFE_DOMAIN 注释），
+ * 且只改写第一条 placement——多族文档过一遍会**丢掉**其余的族，
+ * 所以这里直接不提供，而不是让它悄悄把组合拆掉（06-form-space.md §7 第 4 条）。
+ */
 export function canGenerate(doc: PaperBallDocument): boolean {
-  return doc.units.every((u) => u.family === 'strip-frame');
+  return doc.units.every((u) => u.family === 'strip-frame' && u.path.kind === 'regular-polygon')
+    && doc.placements.length === 1;
 }
 
 export async function generate(budget = 8): Promise<void> {
@@ -232,7 +251,13 @@ export async function generate(budget = 8): Promise<void> {
  * 需要一份 strip-frame 单元当模板——骨架单元的结构由单元自身决定，不在这条枚举里。
  */
 export function canSearchForms(doc: PaperBallDocument): boolean {
-  return doc.units[0]?.family === 'strip-frame';
+  // 枚举的是**单族、正多边形**的结构坐标：组合多一个「两族相对相位」的自由度，
+  // 一般多边形则多出整个形状本身（顶点坐标不是能穷举的离散坐标）。
+  // 两种情况直接跑都会把设计改写掉，所以不提供（06-form-space.md §7.3 / §10）。
+  const unit = doc.units[0];
+  return unit?.family === 'strip-frame'
+    && unit.path.kind === 'regular-polygon'
+    && doc.placements.length === 1;
 }
 
 export async function searchForms(options: FormSearchOptions = {}): Promise<void> {

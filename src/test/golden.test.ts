@@ -5,9 +5,12 @@
  * 必须显式确认再更新，避免「悄悄改变了实物尺寸」。
  */
 import { expect, it } from 'vitest';
-import { createDefaultDocument, createFitDocument } from '../domain/document.ts';
+import {
+  createCompoundDocument, createDefaultDocument, createFitDocument, createRhombiDocument,
+} from '../domain/document.ts';
 import { buildModel } from '../kernel/build.ts';
 import { buildFabricationPlan } from '../fabrication/plan.ts';
+import { frameRotationalOrder, nominalEdgeLengthMm } from '../kernel/stripFrame.ts';
 import type { PaperBallDocument } from '../domain/types.ts';
 
 function summarize(doc: PaperBallDocument): string {
@@ -16,9 +19,15 @@ function summarize(doc: PaperBallDocument): string {
   const lines: string[] = [];
   lines.push(`carrier=${doc.carrier.family} R=${doc.carrier.circumradiusMm}mm`);
   const path = doc.units[0].path;
-  const shape = path.kind === 'regular-polygon' ? `p${path.sides}` : path.solid;
-  lines.push(`unit=${shape} L=${path.edgeLengthMm}mm w=${doc.units[0].strip.widthMm}mm`);
+  const shape = path.kind === 'regular-polygon' ? `p${path.sides}`
+    : path.kind === 'polygon' ? `poly${path.verticesMm.length}/rot${frameRotationalOrder(path)}`
+      : path.solid;
+  lines.push(`unit=${shape} L=${nominalEdgeLengthMm(path).toFixed(1)}mm w=${doc.units[0].strip.widthMm}mm`);
   lines.push(`instances=${model.metrics.instanceCount} crossings=${model.metrics.crossingCount} triangles=${model.metrics.triangleCount}`);
+  if (model.compound.links.length > 0) {
+    lines.push(`families=${model.compound.families.map((f) => `${f.label}:${f.instanceCount}`).join(',')}`);
+    lines.push(`crossFamilyLinked=${model.metrics.crossFamilyLinkedPairs}`);
+  }
   lines.push(`parityConflicts=${model.parity.conflicts.length} components=${model.parity.componentCount}`);
   lines.push(`minNonDesignClearance=${model.metrics.minNonDesignClearanceMm.toFixed(2)}mm`);
   lines.push(`minCrossingClearance=${model.metrics.minCrossingClearanceMm.toFixed(2)}mm`);
@@ -42,6 +51,14 @@ it('默认 golden path 的数值金标准', () => {
 
 it('FIT 预设的数值金标准', () => {
   expect(summarize(createFitDocument())).toMatchSnapshot();
+});
+
+it('组合预设的数值金标准（内层 12 五边形 + 外层 20 三角形）', () => {
+  expect(summarize(createCompoundDocument())).toMatchSnapshot();
+});
+
+it('三十个互穿菱形的数值金标准（第一个非正多边形单元）', () => {
+  expect(summarize(createRhombiDocument())).toMatchSnapshot();
 });
 
 it('关闭交织后的金标准（用于对比位移与净空的影响）', () => {

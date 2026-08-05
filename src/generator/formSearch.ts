@@ -367,8 +367,11 @@ export function formDocument(
   anchorFilter: readonly number[] = [],
 ): PaperBallDocument {
   const baseUnit = base.units[0];
-  if (!baseUnit || baseUnit.family !== 'strip-frame') {
-    throw new Error('形状搜索需要一份 strip-frame 单元作为模板（骨架单元的结构由单元自身决定）');
+  if (!baseUnit || baseUnit.family !== 'strip-frame' || baseUnit.path.kind !== 'regular-polygon') {
+    throw new Error(
+      '形状搜索需要一份正多边形 strip-frame 单元作为模板：'
+      + '骨架单元的结构由单元自身决定，一般多边形的形状本身不是可穷举的离散坐标',
+    );
   }
   const R = base.carrier.circumradiusMm;
   const carrier = buildCarrier(base.carrier.family, R);
@@ -395,6 +398,8 @@ export function formDocument(
     units: [unit],
     placements: [{
       id: 'placement_main',
+      label: structure.label,
+      colorOffset: 0,
       anchorDomain: structure.anchorDomain,
       symmetry: structure.symmetry,
       anchorFilter: [...anchorFilter],
@@ -609,13 +614,21 @@ function searchOneStructure(
   options: FormSearchOptions,
   seen: Set<string>,
 ): FormCandidate | FormRejection {
+  // 淘汰理由必须说成「在扫过的域里没找到」而不是「这个结构不存在」（06-form-space.md §5.3）：
+  // v0.2 就是因为把一个粗扫最优点的失败写成结构性结论，把 20 六边形整个排除掉了，
+  // 而它其实是一个能标定的形状。所以这里把扫过的域一并写进理由。
+  const scanned = scanDomainText(structure, options);
   const found = searchCoords(base, structure, options);
-  if (!found) return { structure, reason: '参数域内没有既互锁又不自穿的点' };
+  if (!found) return { structure, reason: `在扫过的域里没找到既互锁又不自穿的点（${scanned}）` };
   const candidate = calibrateForm(
     base, structure, found.coords, found.linking, found.sample, options,
   );
   if (!candidate) {
-    return { structure, reason: '任何纸带宽度下都折不出来，或纸带之间根本不相交（是「摆放」不是交织）' };
+    return {
+      structure,
+      reason: `代表点（${scanned}）在任何纸带宽度下都折不出来，或纸带之间根本不相交`
+        + '（是「摆放」不是交织）；换一个代表点可能仍有解',
+    };
   }
   if (seen.has(candidate.signature)) {
     return { structure, reason: `与已有形状同构：${candidate.signature}` };
@@ -625,6 +638,14 @@ function searchOneStructure(
 }
 
 const isCandidate = (x: FormCandidate | FormRejection): x is FormCandidate => 'signature' in x;
+
+/** 淘汰理由里附上扫过的域，读的人才知道这是「没找到」还是「不存在」 */
+function scanDomainText(structure: FormStructure, options: ScanOptions): string {
+  const o = { ...DEFAULT_SCAN, ...options };
+  return `φ∈[0,${structure.phasePeriodDeg.toFixed(0)})° ×${o.phaseCount}`
+    + ` · s∈[${o.sizeRange[0]},${o.sizeRange[1]}] ×${o.sizeSteps}`
+    + ` · d∈[${o.distanceRange[0]},${o.distanceRange[1]}] ×${o.distanceSteps}`;
+}
 
 /** L1 → L2 → L3 全流程（同步）。结果按「好折程度」（边长/最大宽，越小越好）排序。 */
 export function searchForms(

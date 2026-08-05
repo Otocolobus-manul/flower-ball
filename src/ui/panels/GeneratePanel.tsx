@@ -35,8 +35,9 @@ function FormSearchSection(): JSX.Element {
         </p>
         {!supported && (
           <p className="section-note">
-            当前设计的首个单元不是 <code>strip-frame</code>：骨架单元的结构由单元自身决定，
-            不在这条枚举里（见 06-form-space.md §10）。
+            当前设计不在这条枚举的范围内：骨架单元的结构由单元自身决定（06-form-space.md §10），
+            多族组合还多一个「两族相对相位」的自由度，直接跑会丢掉第二族（§7 第 4 条）。
+            两种情况都不提供搜索，而不是让它悄悄改写设计。
           </p>
         )}
         <div className="button-row">
@@ -159,8 +160,9 @@ export function GeneratePanel(): JSX.Element {
         </dl>
         {!supported && (
           <p className="section-note">
-            当前设计使用 <code>skeletal-module</code> 单元：骨架的安全域（棱长、折片、顶点配方）
-            还没有做过参数扫描，生成器暂不覆盖，请手动调参。
+            当前设计使用 <code>skeletal-module</code> 单元（骨架的安全域还没有做过参数扫描），
+            或含多条 placement（有界生成器只改写第一族，跑一遍会丢掉其余的族）。
+            两种情况都请手动调参。
           </p>
         )}
         <div className="button-row">

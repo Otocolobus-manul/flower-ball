@@ -19,9 +19,10 @@ import {
   MIN_FLIP_ROOM_MM, type FoldResolution, type FoldSign,
 } from './vfold.ts';
 import { measureClearance, type ClearanceReport } from './clearance.ts';
+import { analyzeCompound, formatFamilyHistogram, type CompoundReport } from './compound.ts';
 import { buildRibbonMesh, buildRibbonOutline, type RibbonMesh, type RibbonOutline } from './ribbon.ts';
 import { hasErrors, type Diagnostic } from './diagnostics.ts';
-import type { UnitGeometry } from './stripFrame.ts';
+import { frameRotationalOrder, type UnitGeometry } from './stripFrame.ts';
 import { DEG, type Vec3 } from './math.ts';
 
 /** 闭环 frame 首尾一致的容差（弧度） */
@@ -50,6 +51,8 @@ export interface ModelMetrics {
   readonly maxCrossingSeparationMm: number;
   /** 最紧一处交叉的折向余量（标称间距 − 所需间距，mm）；负值表示标称几何本身穿模 */
   readonly minCrossingFoldMarginMm: number;
+  /** 跨族回路对中 lk ≠ 0 的对数（单族文档为 0，见 compound.ts） */
+  readonly crossFamilyLinkedPairs: number;
   readonly buildMs: number;
 }
 
@@ -70,6 +73,8 @@ export interface DerivedModel {
   readonly weave: WeaveResolution;
   readonly fold: FoldResolution;
   readonly clearance: ClearanceReport;
+  /** 多族（多 placement）文档的跨族关系；单族时 links 为空 */
+  readonly compound: CompoundReport;
   readonly outlines: readonly RibbonOutline[];
   readonly meshes: readonly RibbonMesh[];
   readonly diagnostics: readonly Diagnostic[];
@@ -145,6 +150,9 @@ export function buildModel(doc: PaperBallDocument): DerivedModel {
   }));
   const displacedPaths = buildInstancePaths(displacedInstances, widthOf, thicknessOf);
   const clearance = measureClearance(displacedPaths, crossings, weave.requiredSeparationMm);
+  // 跨族互锁判定（06-form-space.md §7 第 1 条）。用标称中心线而不是位移后的：
+  // 位移只作用于预览，拓扑不该随它变。单族文档在 analyzeCompound 里直接短路。
+  const compound = analyzeCompound(doc.placements, instances, crossings);
 
   const outlines: RibbonOutline[] = [];
   const meshes: RibbonMesh[] = [];
@@ -191,21 +199,74 @@ export function buildModel(doc: PaperBallDocument): DerivedModel {
     const anchorCount = anchorsFor(carrier.mesh, placement.anchorDomain).length;
     for (const layer of placement.layers) {
       const unit = unitById.get(layer.unitId);
-      if (!unit || unit.path.kind !== 'regular-polygon') continue;
-      if (isOrbitFolded(placement.anchorDomain, unit.path.sides)) continue;
+      if (!unit || unit.path.kind === 'polyhedral-skeleton') continue;
+      // 相容律读的是**单元自身的旋转对称阶**，不是顶点数：
+      // 菱形有 4 个顶点但只有 2 阶对称（06-form-space.md §3）。
+      const order = frameRotationalOrder(unit.path);
+      if (isOrbitFolded(placement.anchorDomain, order)) continue;
       const count = instances.filter(
         (i) => i.placementId === placement.id && i.layerId === layer.id,
       ).length;
+      const shape = unit.path.kind === 'regular-polygon'
+        ? `正 ${unit.path.sides} 边形`
+        : `单元「${unit.label}」（${unit.path.verticesMm.length} 个顶点，${order} 阶旋转对称）`;
       diagnostics.push({
         code: 'placement/orbit-not-folded',
         severity: 'warning',
         confidence: 'checked',
-        message: `正 ${unit.path.sides} 边形放在 ${placement.anchorDomain} 锚点（${axisOrder} 次轴）上不相容：`
+        message: `${shape}放在 ${placement.anchorDomain} 锚点（${axisOrder} 次轴）上不相容：`
+          + `旋转对称阶 ${order} 不是 ${axisOrder} 的倍数，`
           + `每个锚点留下 ${axisOrder} 份互相旋转的副本，共 ${count} 个实例（折叠时应为 ${anchorCount} 个）`,
-        hint: `换成该锚点域相容的边数（${compatibleSides(placement.anchorDomain, 3, 12).join(' / ')}），`
-          + '或改用其他锚点域；也可以明确保留完整轨道，但必须自己通过净空检查',
+        hint: unit.path.kind === 'regular-polygon'
+          ? `换成该锚点域相容的边数（${compatibleSides(placement.anchorDomain, 3, 12).join(' / ')}），`
+            + '或改用其他锚点域；也可以明确保留完整轨道，但必须自己通过净空检查'
+          : `改用轴阶整除 ${order} 的锚点域，或换一个旋转对称阶是 ${axisOrder} 的倍数的单元；`
+            + '也可以明确保留完整轨道，但必须自己通过净空检查',
       });
     }
+  }
+  // 跨族关系（06-form-space.md §7 第 1 条）。交叉与净空是在全体实例上跑的，
+  // 「外层套在外面」与「外层穿过内层」在那些诊断里长得一样，只有 lk 能分开。
+  const labelOfFamily = new Map(compound.families.map((f) => [f.placementId, f.label]));
+  for (const link of compound.links) {
+    const [la, lb] = [labelOfFamily.get(link.a) ?? link.a, labelOfFamily.get(link.b) ?? link.b];
+    if (link.degenerate) {
+      diagnostics.push({
+        code: 'compound/linking-degenerate',
+        severity: 'error',
+        confidence: 'checked',
+        message: `「${la}」与「${lb}」之间有中心线相交：lk 在相交构型上无定义，这个组合不是一个结构`,
+        hint: '改变外层的相位、尺寸或轴距把两族的中心线分开',
+      });
+      continue;
+    }
+    if (link.comparedPairs === 0) continue; // 两侧都是开口纸带，lk 无从谈起
+    if (link.linkedPairs === 0) {
+      diagnostics.push({
+        code: 'compound/families-not-linked',
+        severity: 'warning',
+        confidence: 'checked',
+        message: `「${la}」与「${lb}」跨族 lk 全为 0`
+          + `（${link.crossingCount} 处跨族交叉）：两族多半只是套在一起，不是一个复合体`,
+        hint: 'lk = 0 不能反证未链接，但配合交叉数它足以说明「外层套在外面」；'
+          + '减小外层轴距或增大外层尺寸，让外层真的穿过内层',
+      });
+      continue;
+    }
+    const partial = link.aLinkedInstances < link.comparedInstancesA
+      || link.bLinkedInstances < link.comparedInstancesB;
+    diagnostics.push({
+      code: 'compound/families-linked',
+      severity: partial ? 'warning' : 'info',
+      confidence: 'checked',
+      message: `「${la}」与「${lb}」互锁：${link.linkedPairs}/${link.comparedPairs} 对回路 lk ≠ 0`
+        + `（谱 ${formatFamilyHistogram(link)}），`
+        + `${la} 有 ${link.aLinkedInstances}/${link.comparedInstancesA} 个实例、`
+        + `${lb} 有 ${link.bLinkedInstances}/${link.comparedInstancesB} 个实例参与`,
+      hint: partial
+        ? '有实例没有与另一族互锁：它们靠邻居撑着，取下来不会散但也没锁住，检查是否要调整相对相位'
+        : undefined,
+    });
   }
   for (const conflict of parity.conflicts) {
     diagnostics.push({
@@ -358,6 +419,7 @@ export function buildModel(doc: PaperBallDocument): DerivedModel {
     foldFlipCount: fold.flipCount,
     maxCrossingSeparationMm: separations.length > 0 ? Math.max(...separations) : 0,
     minCrossingFoldMarginMm: foldMargins.length > 0 ? minOf(foldMargins) : 0,
+    crossFamilyLinkedPairs: compound.links.reduce((n, l) => n + l.linkedPairs, 0),
     buildMs: ended - started,
   };
 
@@ -377,6 +439,7 @@ export function buildModel(doc: PaperBallDocument): DerivedModel {
     weave,
     fold,
     clearance,
+    compound,
     outlines,
     meshes,
     diagnostics,

@@ -10,13 +10,14 @@ import { createFitDocument, documentFromJson, documentToJson } from '../domain/d
 import { buildModel } from '../kernel/build.ts';
 import { buildFabricationPlan } from '../fabrication/plan.ts';
 import { skeletonSpec } from '../kernel/skeleton.ts';
+import { nominalEdgeLengthMm } from '../kernel/stripFrame.ts';
 import { closestPointsBetweenSegments, distance, dot, normalize, DEG } from '../kernel/math.ts';
 import { interpenetratingCrossings } from './interpenetration.ts';
 
 const doc = createFitDocument();
 const model = buildModel(doc);
 const plan = buildFabricationPlan(doc, model, { now: '2026-01-01T00:00:00.000Z' });
-const edgeLengthMm = doc.units[0].path.edgeLengthMm;
+const edgeLengthMm = nominalEdgeLengthMm(doc.units[0].path);
 
 describe('FIT 骨架与轨道', () => {
   it('十二面体旋转群下的轨道是 5 个四面体、30 条棱', () => {

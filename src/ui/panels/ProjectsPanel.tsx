@@ -3,7 +3,8 @@ import {
   deleteProject, isStorageAvailable, listProjects, loadProject, type ProjectSummary,
 } from '../../storage/projects.ts';
 import {
-  createDefaultDocument, createFitDocument, documentFromJson, documentToJson,
+  createCompoundDocument, createDefaultDocument, createFitDocument, createRhombiDocument,
+  documentFromJson, documentToJson,
 } from '../../domain/document.ts';
 import { downloadText, pickTextFile, slugify } from '../../storage/files.ts';
 import { replaceDocument, saveCurrentProject, setStatus, useAppState } from '../store.ts';
@@ -51,6 +52,20 @@ export function ProjectsPanel(): JSX.Element {
             title="五个互穿四面体：30 条直纸带，顶点靠端头折片互锁"
           >
             新建（五个互穿四面体）
+          </button>
+          <button
+            type="button"
+            onClick={() => replaceDocument(createCompoundDocument(`compound-${Date.now().toString(36)}`), '新建组合')}
+            title="内层 12 个五边形框 + 外层 20 个三角形框；两族跨族互锁，母体半径 80 mm（R=48 时纸带宽度不够）"
+          >
+            新建（五边形 + 三角形组合）
+          </button>
+          <button
+            type="button"
+            onClick={() => replaceDocument(createRhombiDocument(`rhombi-${Date.now().toString(36)}`), '新建菱形')}
+            title="30 个互穿菱形：第一个非正多边形单元，旋转对称阶 2 决定它只在 2 次棱轴上折叠"
+          >
+            新建（三十个互穿菱形）
           </button>
           <button
             type="button"

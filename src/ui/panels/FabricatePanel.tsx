@@ -5,6 +5,7 @@ import { pageToSvg } from '../../fabrication/svg.ts';
 import { planToPdf } from '../../fabrication/pdf.ts';
 import { downloadBytes, downloadText, slugify } from '../../storage/files.ts';
 import { documentToJson } from '../../domain/document.ts';
+import { nominalEdgeLengthMm } from '../../kernel/stripFrame.ts';
 
 const ACTION_LABEL: Record<string, string> = {
   prepare: '准备',
@@ -205,9 +206,10 @@ export function FabricatePanel(): JSX.Element {
 function VerificationForm(props: { onCancel: () => void; onDone: () => void }): JSX.Element {
   const doc = useAppState((s) => s.doc);
   const [paper, setPaper] = useState('');
-  const [measured, setMeasured] = useState(doc.units[0].path.edgeLengthMm);
+  const [measured, setMeasured] = useState(nominalEdgeLengthMm(doc.units[0].path));
   const [notes, setNotes] = useState('');
-  const nominal = doc.units[0].path.edgeLengthMm;
+  // 一般多边形没有唯一的「边长」，校准量的是纸上最长的那段可测特征
+  const nominal = nominalEdgeLengthMm(doc.units[0].path);
   const scale = nominal > 0 ? (measured / nominal) * 100 : 100;
 
   return (

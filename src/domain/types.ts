@@ -11,7 +11,7 @@ import type { AnchorDomain } from '../kernel/anchors.ts';
 import type { CarrierFamily } from '../kernel/carriers.ts';
 import type { SymmetryGroupId } from '../kernel/symmetry.ts';
 
-export const SCHEMA_VERSION = '0.4.0';
+export const SCHEMA_VERSION = '0.5.0';
 
 export type Handedness = 'left' | 'right';
 
@@ -36,6 +36,32 @@ export interface RegularPolygonPath {
   readonly edgeLengthMm: number;
 }
 
+/** 单元局部 XY 平面上的一点（mm） */
+export type PointMm = readonly [number, number];
+
+/**
+ * 一般平面多边形：顶点显式给出，不要求等边等角。
+ * 菱形、鸢形、不等边三角形、带尖角的多边形都落在这里。
+ *
+ * 为什么存顶点而不是「边长 + 转角」：模板与 BOM 本来就是从**实例的世界坐标点**
+ * 反算段长与转角的（`fabrication/plan.ts` 的 `instanceRecipe`），
+ * 存一份转角只会多出一个可能与顶点不一致的真相。
+ *
+ * 为什么不存旋转对称阶：它是几何事实，由 `polygonRotationalOrder` 算出来。
+ * 存在文档里就可能撒谎——而轨道要不要折叠正取决于它（06-form-space.md §3），
+ * 撒谎的后果是诊断说 30 份、实际生成 60 份。
+ *
+ * 约定：顶点绕单元局部 +Z 逆时针排列，闭合时不重复首点；
+ * 旋转对称性是相对**局部原点**判定的，因此对称图形应当以原点为中心给出。
+ */
+export interface PolygonPath {
+  readonly kind: 'polygon';
+  readonly verticesMm: readonly PointMm[];
+}
+
+/** `strip-frame` 能用的平面闭合路径 */
+export type FramePath = RegularPolygonPath | PolygonPath;
+
 /** `skeletal-module` 支持的骨架 */
 export type SkeletonSolid = 'tetrahedron';
 
@@ -51,7 +77,7 @@ export interface PolyhedralSkeletonPath {
 }
 
 /** M2 会加入 { kind: 'star-polygon', p, q } 等，因此这里保持可辨识联合 */
-export type UnitPath = RegularPolygonPath | PolyhedralSkeletonPath;
+export type UnitPath = FramePath | PolyhedralSkeletonPath;
 
 /**
  * V 折的折向策略。
@@ -85,7 +111,7 @@ export interface StripFrameUnit {
   readonly id: string;
   readonly family: 'strip-frame';
   readonly label: string;
-  readonly path: RegularPolygonPath;
+  readonly path: FramePath;
   readonly strip: StripSpec;
   readonly ports: readonly Port[];
 }
@@ -129,12 +155,25 @@ export interface LayerProgram {
   readonly colorPerGroup: boolean;
 }
 
+/**
+ * 一条 placement 就是复合体里的一「族」（06-form-space.md §7）：
+ * 参考照片里内层是 5 次轴上的多边形框、外层是 3 次轴上的三角形框，各是一族。
+ * 同一条 placement 里的多个 layer 是**同心层**，属于同一族。
+ */
 export interface PlacementProgram {
   readonly id: string;
+  /** 族名，出现在诊断、BOM 与装配步骤里 */
+  readonly label: string;
   readonly anchorDomain: AnchorDomain;
   readonly symmetry: SymmetryGroupId;
   /** 只保留这些锚点索引；空数组表示全部 */
   readonly anchorFilter: readonly number[];
+  /**
+   * 族级调色板偏移：族内每个 layer 的 colorIndex 都加上它。
+   * 「内层一色、外层一色」因此是一个控制项，而不是逐层去数调色板下标；
+   * `colorPerGroup` 会让一个族占掉连续几个色位，靠这个偏移把两族错开。
+   */
+  readonly colorOffset: number;
   readonly layers: readonly LayerProgram[];
 }
 

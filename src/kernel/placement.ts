@@ -164,7 +164,9 @@ function buildOnePlacement(
           placementId: placement.id,
           layerId: layer.id,
           unitId: layer.unitId,
-          colorIndex: layer.colorPerGroup ? layer.colorIndex + groupIndex : layer.colorIndex,
+          // 族级偏移把两族的色位错开；colorPerGroup 让一份拷贝占一个色位
+          colorIndex: placement.colorOffset
+            + (layer.colorPerGroup ? layer.colorIndex + groupIndex : layer.colorIndex),
           transform: copy.transform,
           seedAnchorId: copy.anchorId,
           groupIndex,

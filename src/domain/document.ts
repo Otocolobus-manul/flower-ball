@@ -52,9 +52,11 @@ export function createDefaultDocument(seed = 'paper-ball-001'): PaperBallDocumen
     units: [unit],
     placements: [{
       id: 'placement_main',
+      label: '五边形框',
       anchorDomain: 'faces',
       symmetry: 'icosahedral-rotation',
       anchorFilter: [],
+      colorOffset: 0,
       layers: [{
         id: 'layer_0',
         unitId: unit.id,
@@ -134,9 +136,11 @@ export function createFitDocument(seed = 'fit-001'): PaperBallDocument {
     units: [unit],
     placements: [{
       id: 'placement_main',
+      label: '四面体骨架',
       anchorDomain: 'carrier',
       symmetry: 'icosahedral-rotation',
       anchorFilter: [],
+      colorOffset: 0,
       layers: [{
         id: 'layer_0',
         unitId: unit.id,
@@ -175,6 +179,173 @@ export function createFitDocument(seed = 'fit-001'): PaperBallDocument {
       notes: '',
     },
     palette: [...DEFAULT_PALETTE],
+  };
+}
+
+/**
+ * 组合（compound）预设：内层 12 个五边形框 + 外层 20 个三角形框（06-form-space.md §7）。
+ *
+ * 两族各自都是 §5.3 目录里的形状——内层是默认花球（faces / p5），
+ * 外层是顶点锚点上的 20 三角形（vertices / p3，3 | 3 所以轨道折叠成 20 份）。
+ * 合起来 32 个实例，跨族 lk 谱是 60 对 lk ≠ 0：每个五边形锁住 5 个三角形、
+ * 每个三角形锁住 3 个五边形，正好是十二面体的面-顶点关联。
+ *
+ * **母体半径是 80 mm 而不是默认的 48 mm，这是被判据逼出来的**：
+ * 在 R = 48 上，真正互锁（而不是「外层套在外面」）的那些参数点二分出来的
+ * 最大纸带宽只有 3.62 mm，低于 5 mm 材料下限——按 §5.2 的 R_min 倒推需要
+ * R ≥ 66 mm。取 80 mm 留出余量，交付宽 5.5 mm 时折向余量 +0.67 mm。
+ * 代价是纸带变长：五边形框要拼接成 2 片，模板占 3 页。
+ *
+ * 参数 (φ = 110°, s = 0.6, d = 1.1) 由扫描选出：它在「跨族 lk 全部非零」的点里
+ * 二分出的最大纸带宽最大。s / d 的含义见 06-form-space.md §2。
+ */
+export function createCompoundDocument(seed = 'compound-001'): PaperBallDocument {
+  const now = new Date().toISOString();
+  const circumradiusMm = 80;
+  const base = createDefaultDocument(seed);
+  const baseUnit = base.units[0] as StripFrameUnit;
+  const widthMm = 5.5;
+  const inner: StripFrameUnit = {
+    ...baseUnit,
+    id: 'unit_pentagon',
+    label: '正五边形纸带框',
+    // 默认花球的比例（边长/R = 51.5/48）随母体线性放大
+    path: { kind: 'regular-polygon', sides: 5, edgeLengthMm: 85.8 },
+    strip: { ...baseUnit.strip, widthMm },
+  };
+  const outer: StripFrameUnit = {
+    ...inner,
+    id: 'unit_triangle',
+    label: '正三边形纸带框',
+    // s = 0.6：外接半径 = 0.6 R，于是边长 = 2 · 0.6 R · sin60°
+    path: { kind: 'regular-polygon', sides: 3, edgeLengthMm: 83.1 },
+  };
+  return {
+    ...base,
+    id: newId('design'),
+    name: '五边形 + 三角形组合',
+    createdAt: now,
+    updatedAt: now,
+    carrier: { family: 'dodecahedron', circumradiusMm },
+    units: [inner, outer],
+    placements: [
+      {
+        id: 'placement_pentagons',
+        label: '内层五边形',
+        anchorDomain: 'faces',
+        symmetry: 'icosahedral-rotation',
+        anchorFilter: [],
+        colorOffset: 0,
+        layers: [{
+          id: 'layer_pentagons',
+          unitId: inner.id,
+          scale: 1,
+          radialOffsetMm: 0,
+          phaseDeg: 0,
+          handedness: 'right',
+          colorIndex: 0,
+          colorPerGroup: false,
+        }],
+      },
+      {
+        id: 'placement_triangles',
+        label: '外层三角形',
+        anchorDomain: 'vertices',
+        symmetry: 'icosahedral-rotation',
+        anchorFilter: [],
+        // 族级偏移把外层推到调色板的第 2 位：内层一色、外层一色是一个控制项
+        colorOffset: 2,
+        layers: [{
+          id: 'layer_triangles',
+          unitId: outer.id,
+          scale: 1,
+          // d = 1.1：顶点锚点半径就是 R，所以偏移 = 1.1 R − R
+          radialOffsetMm: 0.1 * circumradiusMm,
+          phaseDeg: 110,
+          handedness: 'right',
+          colorIndex: 0,
+          colorPerGroup: false,
+        }],
+      },
+    ],
+    // §6：复合体的上下关系是几何给定的，交替 parity 在这里必然冲突
+    weave: { ...base.weave, mode: 'none' },
+  };
+}
+
+/**
+ * 十二面体棱心（2 次轴锚点）到球心的距离 / 外接半径 = (3+√5)/(√3(1+√5))。
+ * 预设里要用它把「轴距 d」换算成文档存的 `radialOffsetMm`，
+ * 而 `domain/` 不依赖 `kernel/`，所以这里写成常量，由测试对着
+ * `anchorsFor(mesh,'edges')` 复核，防止两边悄悄漂移。
+ */
+export const DODECAHEDRON_EDGE_ANCHOR_PER_CIRCUMRADIUS = (3 + Math.sqrt(5))
+  / (Math.sqrt(3) * (1 + Math.sqrt(5)));
+
+/**
+ * 30 个互穿菱形（06-form-space.md §10 第 6 条）。
+ *
+ * 第一个**非正多边形**单元：菱形有 4 个顶点，旋转对称阶却是 **2**，
+ * 所以它只在 2 次棱轴上折叠成 30 份——相容律读的是对称阶不是顶点数，
+ * 这个预设就是那条规则的活样本（换到面/顶点锚点上会立刻散成 60 份并报警）。
+ *
+ * 参数由扫描选出：锐角 82°、边长 98 mm、φ = 15°、d = 1.10。
+ * 扫描的目标函数仍是 §5.2 的「最小杆间距 / 边长」，再对候选点二分最大纸带宽。
+ *
+ * **黄金菱形（锐角 63.435°，菱形三十面体的面）也是互锁的**——扫过的域里有 2538 个
+ * 互锁点——但它二分出来的最好结果是 `边长/最大宽 ≈ 37.9`、`R_min ≈ 97 mm`，
+ * 属于「要么很大要么很窄」那一档；82° 的同一指标是 15.9 / 46 mm。
+ * 也就是说球更喜欢一个接近正方形的菱形，而不是那个有名字的。
+ * UI 上的「菱形锐角」可以直接调到 63.435° 去做那一版，代价是球要大一倍。
+ */
+export function createRhombiDocument(seed = 'rhombi-001'): PaperBallDocument {
+  const now = new Date().toISOString();
+  const circumradiusMm = 56;
+  const base = createDefaultDocument(seed);
+  const baseUnit = base.units[0] as StripFrameUnit;
+  const acuteDeg = 82;
+  const edgeLengthMm = 98;
+  // rhombusPath 的等价写法：半对角线 = 边长 × cos/sin(锐角/2)，绕原点给出
+  const half = (acuteDeg * Math.PI) / 360;
+  const px = edgeLengthMm * Math.cos(half);
+  const py = edgeLengthMm * Math.sin(half);
+  const unit: StripFrameUnit = {
+    ...baseUnit,
+    id: 'unit_rhombus',
+    label: '菱形纸带框',
+    path: { kind: 'polygon', verticesMm: [[px, 0], [0, py], [-px, 0], [0, -py]] },
+    strip: { ...baseUnit.strip, widthMm: 5.5 },
+  };
+  return {
+    ...base,
+    id: newId('design'),
+    name: '三十个互穿菱形',
+    createdAt: now,
+    updatedAt: now,
+    carrier: { family: 'dodecahedron', circumradiusMm },
+    units: [unit],
+    placements: [{
+      id: 'placement_rhombi',
+      label: '菱形框',
+      anchorDomain: 'edges',
+      symmetry: 'icosahedral-rotation',
+      anchorFilter: [],
+      colorOffset: 0,
+      layers: [{
+        id: 'layer_rhombi',
+        unitId: unit.id,
+        scale: 1,
+        radialOffsetMm: 1.1 * circumradiusMm
+          - DODECAHEDRON_EDGE_ANCHOR_PER_CIRCUMRADIUS * circumradiusMm,
+        // 相位周期是 360/2 = 180°（旋转对称阶 2），不是 90°
+        phaseDeg: 15,
+        handedness: 'right',
+        colorIndex: 2,
+        colorPerGroup: false,
+      }],
+    }],
+    // §6：复合体的上下关系是几何给定的
+    weave: { ...base.weave, mode: 'none' },
   };
 }
 
@@ -220,11 +391,26 @@ export function validateDocument(value: unknown): PaperBallDocument {
       require(unit.path.solid === 'tetrahedron', `未支持的骨架: ${unit.path.solid}`);
       require(unit.joint?.kind === 'vertex-tab-lock', `单元 ${unit.id} 的节点类型未实现`);
       require(unit.joint.tabLengthMm > 0, '端头折片长度需为正');
-    } else {
-      require(unit.path.kind === 'regular-polygon', '仅支持 regular-polygon 路径');
+    } else if (unit.path.kind === 'regular-polygon') {
       require(unit.path.sides >= 3 && unit.path.sides <= 12, '边数需在 3..12');
+    } else {
+      require(unit.path.kind === 'polygon', `未支持的路径类型: ${String(unit.path.kind)}`);
+      const vs = unit.path.verticesMm;
+      require(Array.isArray(vs) && vs.length >= 3, '一般多边形至少需要 3 个顶点');
+      require(
+        vs.every((v) => Array.isArray(v) && v.length === 2 && v.every(Number.isFinite)),
+        '一般多边形的顶点必须是两个有限数',
+      );
+      // 相邻重合的顶点会让段方向无定义，进而让 frame 与折角全部退化
+      require(
+        vs.every((v, i) => {
+          const w = vs[(i + 1) % vs.length];
+          return Math.hypot(v[0] - w[0], v[1] - w[1]) > 1e-6;
+        }),
+        '一般多边形存在重合的相邻顶点',
+      );
     }
-    require(unit.path.edgeLengthMm > 0, '边长需为正');
+    if (unit.path.kind !== 'polygon') require(unit.path.edgeLengthMm > 0, '边长需为正');
     require(unit.strip.widthMm > 0, '纸带宽度需为正');
     require(
       typeof unit.strip.vFold?.angleDeg === 'number'
@@ -236,7 +422,15 @@ export function validateDocument(value: unknown): PaperBallDocument {
       `单元 ${unit.id} 的 V 折折向策略非法`,
     );
   }
+  const placementIds = new Set<string>();
   for (const placement of doc.placements!) {
+    require(!placementIds.has(placement.id), `布置 ID 重复: ${placement.id}`);
+    placementIds.add(placement.id);
+    require(typeof placement.label === 'string', `布置 ${placement.id} 缺少族名`);
+    require(
+      Number.isInteger(placement.colorOffset) && placement.colorOffset >= 0,
+      `布置 ${placement.id} 的族级调色板偏移需为非负整数`,
+    );
     require(placement.layers.length > 0, `布置 ${placement.id} 没有层`);
     for (const layer of placement.layers) {
       require(unitIds.has(layer.unitId), `层 ${layer.id} 引用了不存在的单元 ${layer.unitId}`);
@@ -286,6 +480,17 @@ const MIGRATIONS: Record<string, (doc: Record<string, unknown>) => Record<string
     placements: (doc.placements as { layers: Record<string, unknown>[] }[]).map((placement) => ({
       ...placement,
       layers: placement.layers.map((layer) => ({ ...layer, colorPerGroup: false })),
+    })),
+  }),
+  // 0.4.0 → 0.5.0：placement 升为显式的「族」，带族名与族级调色板偏移。
+  // 老文档都是单族的，偏移取 0 即可保持配色逐字不变。
+  '0.4.0': (doc) => ({
+    ...doc,
+    schemaVersion: '0.5.0',
+    placements: (doc.placements as Record<string, unknown>[]).map((placement, i) => ({
+      ...placement,
+      label: typeof placement.label === 'string' ? placement.label : `族 ${i + 1}`,
+      colorOffset: 0,
     })),
   }),
 };

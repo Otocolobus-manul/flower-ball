@@ -10,6 +10,7 @@ import { jointOf, jointRecipeFor } from './joints.ts';
 import type { DerivedModel } from '../kernel/build.ts';
 import type { UnitInstance } from '../kernel/placement.ts';
 import { countBySeverity, type Diagnostic } from '../kernel/diagnostics.ts';
+import { familyAssemblyOrder } from '../kernel/compound.ts';
 import { hashSeed } from '../domain/rng.ts';
 import { distance, dot, normalize, scale as vscale, sub, type Vec3 } from '../kernel/math.ts';
 import {
@@ -406,11 +407,32 @@ function buildAssemblySteps(
 ): { steps: AssemblyStep[]; warnings: string[] } {
   const warnings: string[] = [];
   const radius = doc.carrier.circumradiusMm;
+  // 多族（多 placement）时先按族排（06-form-space.md §7 第 3 条）：
+  // 互锁的两族里后做的那族必须以**展开**状态穿过先做的那族，
+  // 而从外面把纸带穿进去比把纸带塞进已经封死的内层可行得多，所以从内到外。
+  const families = familyAssemblyOrder(model.compound);
+  const familyRank = new Map(families.map((f, i) => [f.placementId, i]));
+  const familyLabel = new Map(families.map((f) => [f.placementId, f.label]));
+  const multiFamily = families.length > 1;
   const ordered = [...model.instances].sort((a, b) => {
+    const fa = familyRank.get(a.placementId) ?? 0;
+    const fb = familyRank.get(b.placementId) ?? 0;
+    if (fa !== fb) return fa - fb;
     const ca = centroidOf(a.points);
     const cb = centroidOf(b.points);
     return ca[2] - cb[2] || ca[1] - cb[1] || ca[0] - cb[0] || (a.id < b.id ? -1 : 1);
   });
+  // 本族与哪些**先做的**族互锁：只有这种关系才要求「穿进去」，
+  // 单纯套在外面的族按顺序摆上去就行。
+  const linkedEarlierFamilies = new Map<string, string[]>();
+  for (const link of model.compound.links) {
+    if (link.linkedPairs === 0) continue;
+    const [ra, rb] = [familyRank.get(link.a) ?? 0, familyRank.get(link.b) ?? 0];
+    const [earlier, later] = ra < rb ? [link.a, link.b] : [link.b, link.a];
+    const list = linkedEarlierFamilies.get(later) ?? [];
+    list.push(familyLabel.get(earlier) ?? earlier);
+    linkedEarlierFamilies.set(later, list);
+  }
   const orderIndex = new Map(ordered.map((inst, i) => [inst.index, i]));
 
   const crossPartners = new Map<number, Set<number>>();
@@ -464,6 +486,7 @@ function buildAssemblySteps(
   }
 
   const closedSoFar: string[] = [];
+  let previousFamily: string | null = null;
   for (const inst of ordered) {
     const partners = crossPartners.get(inst.index) ?? new Set<number>();
     const earlier = [...partners]
@@ -475,10 +498,30 @@ function buildAssemblySteps(
     if (later.length > 0) {
       stepWarnings.push(`还有 ${later.length} 个单元将穿过本单元，闭合后不要施加过大张力。`);
     }
+    const label = familyLabel.get(inst.placementId) ?? inst.placementId;
+    const threadThrough = linkedEarlierFamilies.get(inst.placementId) ?? [];
+    // 换族时插一条说明：这一族与先做的哪些族互锁，因而必须穿进去而不是套上去
+    if (multiFamily && inst.placementId !== previousFamily) {
+      previousFamily = inst.placementId;
+      push({
+        action: threadThrough.length > 0 ? 'thread' : 'place',
+        title: `开始「${label}」`,
+        detail: threadThrough.length > 0
+          ? `这一族与已完成的 ${threadThrough.join('、')} 互锁（跨族 lk ≠ 0），`
+            + '所以每条纸带都必须在**展开**状态下穿进去再闭合——先闭合再套上去是装不进去的。'
+          : `这一族与先做的族没有互锁关系，按位置摆上去即可；`
+            + '若发现纸带被挡住，说明设计与预览不一致，先回到预览核对。',
+        involvedInstanceIds: [],
+        requiresInstanceIds: [...closedSoFar],
+        camera: cameraFor([0.6, 0.4, 1], radius),
+        explodeFactor: 0.25,
+        warnings: [],
+      });
+    }
 
     push({
-      action: 'place',
-      title: `放置 ${inst.id}`,
+      action: threadThrough.length > 0 ? 'thread' : 'place',
+      title: multiFamily ? `放置 ${inst.id}（${label}）` : `放置 ${inst.id}`,
       detail: [
         earlier.length > 0
           ? `把展开的纸带穿过已完成的 ${earlier.join('、')}，按预览中的位置对齐。`
@@ -514,6 +557,13 @@ function buildAssemblySteps(
     closedSoFar.push(inst.id);
   }
 
+  if (multiFamily) {
+    warnings.push(
+      `多族装配顺序：${families.map((f) => `${f.label}（平均半径 ${f.meanRadiusMm.toFixed(0)} mm）`).join(' → ')}。`
+      + '顺序按中心线到球心的平均距离从内到外——互锁的两族里后做的那族必须以展开状态穿过先做的那族，'
+      + '从外面穿进去比把纸带塞进已封死的内层可行得多。这是**启发式**，不是可达性证明。',
+    );
+  }
   warnings.push(
     '装配顺序是显式线性顺序，其可行性依赖「纸带在闭合前可穿过已完成单元」这一前提，'
     + '尚未做通用装配可达性证明（见 ADR-003）。',

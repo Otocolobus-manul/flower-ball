@@ -113,19 +113,29 @@ export const ANCHOR_AXIS_ORDER: Readonly<Record<AnchorDomain, number | null>> = 
 };
 
 /**
- * 相容律：正 `p` 边形放到 n 次轴上时，轨道折叠成「每个锚点一份」
- * 当且仅当单元绕轴转 `360°/n` 后与自己重合，即 `n | p`。
+ * 相容律：单元放到 n 次轴上时，轨道折叠成「每个锚点一份」
+ * 当且仅当单元绕轴转 `360°/n` 后与自己重合，即 `n | m`，
+ * 其中 **m 是单元自身绕该轴的旋转对称阶**。
+ *
+ * 对正 p 边形 m = p，于是退化成大家熟悉的 `n | p`。
+ * 但这个参数**不是顶点数**：菱形有 4 个顶点而 m = 2，
+ * 所以它只在 2 次棱轴上折叠成 30 份，放到 3 次或 5 次轴上都会散成完整轨道
+ * （见 `stripFrame.ts` 的 `frameRotationalOrder`）。
  *
  * 不满足时不是非法，而是**另一种模式**：同一个锚点上留下 n 份互相旋转的副本，
  * 得到群的完整轨道（十二面体旋转群下是 60 份）。这类构型在当前尺寸域里必然自穿，
  * 所以必须由用户显式选择，而不是滑动边数时默默掉进去。
  */
-export function isOrbitFolded(domain: AnchorDomain, sides: number): boolean {
+export function isOrbitFolded(domain: AnchorDomain, rotationalOrder: number): boolean {
   const n = ANCHOR_AXIS_ORDER[domain];
-  return n === null ? true : sides % n === 0;
+  return n === null ? true : rotationalOrder % n === 0;
 }
 
-/** 该锚点域下能折叠成干净轨道的边数（`min..max` 闭区间内） */
+/**
+ * 该锚点域下能折叠成干净轨道的**正多边形边数**（`min..max` 闭区间内）。
+ * 一般多边形请直接用 `isOrbitFolded(domain, frameRotationalOrder(path))`——
+ * 它的相容性由旋转对称阶决定，与边数无关。
+ */
 export function compatibleSides(domain: AnchorDomain, min = 3, max = 12): number[] {
   const out: number[] = [];
   for (let p = min; p <= max; p++) if (isOrbitFolded(domain, p)) out.push(p);
