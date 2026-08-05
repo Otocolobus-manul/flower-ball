@@ -3,8 +3,9 @@ import {
   activePlacement, applyDocument, selectInstance, selectPlacement, useAppState,
 } from '../store.ts';
 import type {
-  Handedness, PaperBallDocument, PaperSize, PlacementProgram, UnitProgram,
+  FramePath, Handedness, PaperBallDocument, PaperSize, PlacementProgram, SkeletonSolid, UnitProgram,
 } from '../../domain/types.ts';
+import { SKELETON_SOLIDS } from '../../domain/types.ts';
 import { newId } from '../../domain/document.ts';
 import { CARRIER_FAMILIES, buildCarrier } from '../../kernel/carriers.ts';
 import {
@@ -12,8 +13,10 @@ import {
 } from '../../kernel/anchors.ts';
 import {
   frameRotationalOrder, nominalEdgeLengthMm, rhombusAcuteDeg, rhombusPath,
-  scaleFrameToEdgeLength,
+  scaleFrameToEdgeLength, spikedPolygonParams, spikedPolygonPath, starPolygonParams,
+  starPolygonPath, straightNotchSpikeRatio,
 } from '../../kernel/stripFrame.ts';
+import { skeletonEdgeCount, skeletonEdgePerCircumradius } from '../../kernel/skeleton.ts';
 
 /** 锚点域就是母体的一类对称轴（06-form-space.md §2） */
 const ANCHOR_DOMAIN_CHOICES: readonly { value: AnchorDomain; label: string }[] = [
@@ -24,6 +27,59 @@ const ANCHOR_DOMAIN_CHOICES: readonly { value: AnchorDomain; label: string }[] =
 ];
 
 const SIDE_CHOICES = [3, 4, 5, 6, 7, 8, 9, 10] as const;
+
+const SKELETON_LABELS: Readonly<Record<SkeletonSolid, string>> = {
+  tetrahedron: '正四面体',
+  cube: '立方体',
+  octahedron: '正八面体',
+  icosahedron: '正二十面体',
+};
+
+/**
+ * 平面框的四种形态（06-form-space.md §10）。它们都落在同一个 `FramePath` 上
+ * ——正多边形是自己的类型，其余三种都是显式顶点的 `PolygonPath`，
+ * 靠 `stripFrame.ts` 的反查函数认出来，文档里因此不必多存一个可能撒谎的标签。
+ */
+type FrameShape = 'regular' | 'rhombus' | 'spiked' | 'star' | 'custom';
+
+function frameShapeOf(path: FramePath): FrameShape {
+  if (path.kind === 'regular-polygon') return 'regular';
+  if (spikedPolygonParams(path)) return 'spiked';
+  if (starPolygonParams(path)) return 'star';
+  if (rhombusAcuteDeg(path) !== null) return 'rhombus';
+  return 'custom';
+}
+
+/**
+ * 换形态时保持标称边长不变，参数取该形态下的一个可用默认值。
+ *
+ * 「可用」= 在当前锚点域上折叠成每个锚点一份。正多边形的边数与尖角多边形的
+ * 尖角数都直接等于旋转对称阶，所以两者共用 `compatibleSides` 那份清单。
+ */
+function convertFrame(path: FramePath, shape: FrameShape, domain: AnchorDomain): FramePath {
+  const edgeLengthMm = nominalEdgeLengthMm(path);
+  const folded = compatibleSides(domain, 3, 10)[0] ?? 5;
+  switch (shape) {
+    case 'regular':
+      return { kind: 'regular-polygon', sides: folded, edgeLengthMm };
+    case 'rhombus':
+      return rhombusPath(edgeLengthMm, 82);
+    case 'spiked':
+      return spikedPolygonPath(folded, edgeLengthMm, 2.4);
+    case 'star':
+      return starPolygonPath(5, 2, edgeLengthMm);
+    case 'custom':
+      return path;
+  }
+}
+
+/** {p/q} 里 gcd(p,q) = 1 的那些 q：其余是复合星形，不是一条闭合路径 */
+function starSteps(sides: number): number[] {
+  const gcd = (a: number, b: number): number => (b === 0 ? a : gcd(b, a % b));
+  const out: number[] = [];
+  for (let q = 2; q <= (sides - 1) / 2; q++) if (gcd(sides, q) === 1) out.push(q);
+  return out;
+}
 
 type Layer = PlacementProgram['layers'][number];
 
@@ -133,6 +189,14 @@ export function DesignPanel(): JSX.Element {
   // 相位周期是 360/（单元自身的旋转对称阶）：菱形转 180° 就回到自己，周期是 180° 不是 90°
   const frameOrder = unit.path.kind === 'polyhedral-skeleton' ? 1 : frameRotationalOrder(unit.path);
   const phasePeriodDeg = unit.family === 'strip-frame' ? 360 / frameOrder : 360;
+  const frameShape = unit.path.kind === 'polyhedral-skeleton' ? 'custom' : frameShapeOf(unit.path);
+  const spikeParams = unit.path.kind === 'polyhedral-skeleton' ? null : spikedPolygonParams(unit.path);
+  const starParams = unit.path.kind === 'polyhedral-skeleton' ? null : starPolygonParams(unit.path);
+  // 相容律读的是旋转对称阶而不是顶点数（06-form-space.md §3），四种形态共用这句提示
+  const orbitHint = `${frameOrder} 阶旋转对称 · `
+    + (isOrbitFolded(placement.anchorDomain, frameOrder)
+      ? `在当前 ${axisOrder} 次轴上折叠成 ${anchorCount} 份`
+      : `与当前 ${axisOrder} 次轴不相容，会散成完整轨道 60 份`);
 
   const selectedIndex = model?.instances.find((i) => i.id === selectedInstanceId)?.index ?? null;
   const crossings = (model?.crossings ?? []).filter(
@@ -184,8 +248,54 @@ export function DesignPanel(): JSX.Element {
         title={unit.family === 'skeletal-module' ? '单元（skeletal-module）' : '单元（strip-frame）'}
         note={unit.family === 'skeletal-module'
           ? '多面体棱骨架：每条棱一条直纸带，顶点靠端头折片互锁。'
-          : '正多边形或一般平面多边形（菱形等）纸带框；星形 {p/q} 与尖角造型未开放。'}
+          : '平面闭合纸带框：正多边形、菱形、尖角多边形与 {p/q} 星形，都由同一组顶点表达。'}
       >
+        {unit.family === 'skeletal-module' && (
+          <SelectField
+            label="骨架"
+            value={unit.path.solid}
+            options={SKELETON_SOLIDS.map((solid) => ({
+              value: solid,
+              label: `${SKELETON_LABELS[solid]} · ${skeletonEdgeCount(solid)} 条棱`,
+            }))}
+            hint="四面体是唯一一个各拷贝的棱互不相交的：立方体与八面体在十二面体群下的棱两两相交（诊断会报 collision/centerlines-intersect），二十面体只有 1 份、根本不交织"
+            onChange={(solid) => applyDocument((d) => withUnit(d, unit.id, (u) => (
+              u.family === 'skeletal-module'
+                ? {
+                  ...u,
+                  label: `${SKELETON_LABELS[solid]}棱骨架`,
+                  path: {
+                    ...u.path,
+                    solid,
+                    // 顶点仍落在母体外接球上：换骨架时按新的棱长/外接半径重算
+                    edgeLengthMm: Math.round(
+                      d.carrier.circumradiusMm * skeletonEdgePerCircumradius(solid) * 2,
+                    ) / 2,
+                  },
+                }
+                : u)), '更换骨架')}
+          />
+        )}
+        {unit.family === 'strip-frame' && (
+          <SelectField
+            label="形态"
+            value={frameShape}
+            options={[
+              { value: 'regular' as FrameShape, label: '正多边形' },
+              { value: 'rhombus' as FrameShape, label: '菱形' },
+              { value: 'spiked' as FrameShape, label: '尖角多边形' },
+              { value: 'star' as FrameShape, label: '{p/q} 星形（自交，仅预览）' },
+              ...(frameShape === 'custom'
+                ? [{ value: 'custom' as FrameShape, label: '自定义顶点' }]
+                : []),
+            ]}
+            hint="换形态只换顶点，标称边长不变；相容律读的是形态的旋转对称阶，不是顶点数"
+            onChange={(shape) => applyDocument((d) => withUnit(d, unit.id, (u) => (
+              u.family === 'strip-frame'
+                ? { ...u, path: convertFrame(u.path, shape, placement.anchorDomain) }
+                : u)), '修改单元形态')}
+          />
+        )}
         {unit.family === 'strip-frame' && unit.path.kind === 'regular-polygon' && (
           <SelectField
             label="边数"
@@ -210,40 +320,92 @@ export function DesignPanel(): JSX.Element {
             } : u)), '修改边数')}
           />
         )}
-        {unit.family === 'strip-frame' && unit.path.kind === 'polygon' && (
+        {frameShape === 'rhombus' && unit.path.kind === 'polygon' && (
+          <NumberField
+            label="菱形锐角"
+            unit="°"
+            value={rhombusAcuteDeg(unit.path) ?? 0}
+            min={20}
+            max={90}
+            step={0.5}
+            hint={`${unit.path.verticesMm.length} 个顶点 · ${orbitHint}`}
+            onChange={(v) => applyDocument((d) => withUnit(d, unit.id, (u) => (
+              u.family === 'strip-frame' && u.path.kind === 'polygon'
+                ? { ...u, path: rhombusPath(nominalEdgeLengthMm(u.path), v) }
+                : u)), '修改菱形锐角')}
+          />
+        )}
+        {frameShape === 'spiked' && spikeParams && (
           <>
-            <NumberField
-              label="菱形锐角"
-              unit="°"
-              value={rhombusAcuteDeg(unit.path) ?? 0}
-              min={20}
-              max={90}
-              step={0.5}
-              hint={`${unit.path.verticesMm.length} 个顶点 · ${frameOrder} 阶旋转对称 · `
-                + (isOrbitFolded(placement.anchorDomain, frameOrder)
-                  ? `在当前 ${axisOrder} 次轴上折叠成 ${anchorCount} 份`
-                  : `与当前 ${axisOrder} 次轴不相容，会散成完整轨道 60 份`)
-                + '；相容律读的是旋转对称阶，不是顶点数'}
-              onChange={(v) => applyDocument((d) => withUnit(d, unit.id, (u) => (
-                u.family === 'strip-frame' && u.path.kind === 'polygon'
-                  ? { ...u, path: rhombusPath(nominalEdgeLengthMm(u.path), v) }
-                  : u)), '修改菱形锐角')}
-            />
             <SelectField
-              label="改回正多边形"
-              value={0}
-              options={[{ value: 0, label: '保持一般多边形' },
-                ...SIDE_CHOICES.map((p) => ({ value: p, label: `换成正 ${p} 边形` }))]}
-              onChange={(v) => {
-                if (v === 0) return;
-                applyDocument((d) => withUnit(d, unit.id, (u) => (u.family === 'strip-frame' ? {
-                  ...u,
-                  label: `正${v}边形纸带框`,
-                  path: { kind: 'regular-polygon', sides: v, edgeLengthMm: nominalEdgeLengthMm(u.path) },
-                } : u)), '改回正多边形');
-              }}
+              label="尖角数"
+              value={spikeParams.points}
+              options={[3, 4, 5, 6, 8].map((k) => ({
+                value: k,
+                label: isOrbitFolded(placement.anchorDomain, k)
+                  ? `${k} 个尖 · ${anchorCount} 份`
+                  : `${k} 个尖 · 完整轨道 60 份（会自穿）`,
+              }))}
+              hint={`旋转对称阶等于尖角数（不是 ${spikeParams.points * 2} 个顶点数）：${orbitHint}`}
+              onChange={(points) => applyDocument((d) => withUnit(d, unit.id, (u) => (
+                u.family === 'strip-frame'
+                  ? {
+                    ...u,
+                    label: `${points}尖角多边形纸带框`,
+                    path: spikedPolygonPath(points, nominalEdgeLengthMm(u.path), spikeParams.spikeRatio),
+                  }
+                  : u)), '修改尖角数')}
+            />
+            <NumberField
+              label="尖角比"
+              value={spikeParams.spikeRatio}
+              min={1}
+              max={4}
+              step={0.05}
+              hint={`外半径 / 内半径；大于 ${straightNotchSpikeRatio(spikeParams.points).toFixed(2)} 后凹角才真的凹进去，`
+                + '小于它只是一个钝角多边形'}
+              onChange={(v) => applyDocument((d) => withUnit(d, unit.id, (u) => (
+                u.family === 'strip-frame'
+                  ? { ...u, path: spikedPolygonPath(spikeParams.points, nominalEdgeLengthMm(u.path), v) }
+                  : u)), '修改尖角比')}
             />
           </>
+        )}
+        {frameShape === 'star' && starParams && (
+          <>
+            <SelectField
+              label="星形 {p/q}"
+              value={`${starParams.sides}/${starParams.step}`}
+              options={SIDE_CHOICES.filter((p) => p >= 5).flatMap((p) => starSteps(p).map((q) => ({
+                value: `${p}/${q}`,
+                label: `{${p}/${q}}`,
+              })))}
+              hint={'p 是顶点数、q 是每次跨几个顶点；gcd(p,q) > 1 的复合星形不是一条闭合路径，'
+                + '请改用同一族里的多层多边形'}
+              onChange={(v) => {
+                const [p, q] = v.split('/').map(Number);
+                applyDocument((d) => withUnit(d, unit.id, (u) => (
+                  u.family === 'strip-frame'
+                    ? {
+                      ...u,
+                      label: `{${p}/${q}} 星形纸带框`,
+                      path: starPolygonPath(p, q, nominalEdgeLengthMm(u.path)),
+                    }
+                    : u)), '修改星形');
+              }}
+            />
+            <p className="hint">
+              星形框在自身平面内自交 · {orbitHint}。
+              交点处两条纸带的标称分离量是 0，山脊朝外时无论多窄都让不开，
+              所以它只能停在预览（见诊断 unit/self-intersecting）——要尖角外观请用「尖角多边形」。
+            </p>
+          </>
+        )}
+        {frameShape === 'custom' && unit.path.kind === 'polygon' && (
+          <p className="hint">
+            自定义顶点（{unit.path.verticesMm.length} 个）· {orbitHint}。
+            顶点只能由预设或导入的文档给出，面板上只提供整体缩放。
+          </p>
         )}
         <NumberField
           label={unit.family === 'skeletal-module' ? '棱长' : '边长'}
@@ -252,8 +414,10 @@ export function DesignPanel(): JSX.Element {
           min={10}
           max={140}
           step={0.5}
-          hint={unit.family === 'skeletal-module'
-            ? `顶点落在母体顶点上时棱长 = 外接半径 × 1.633 = ${(doc.carrier.circumradiusMm * 1.63299).toFixed(1)} mm`
+          hint={unit.family === 'skeletal-module' && unit.path.kind === 'polyhedral-skeleton'
+            ? `顶点落在母体外接球上时棱长 = 外接半径 × `
+              + `${skeletonEdgePerCircumradius(unit.path.solid).toFixed(3)} = `
+              + `${(doc.carrier.circumradiusMm * skeletonEdgePerCircumradius(unit.path.solid)).toFixed(1)} mm`
             : undefined}
           onChange={(v) => applyDocument((d) => withUnit(d, unit.id, (u) => (u.family === 'skeletal-module'
             ? { ...u, path: { ...u.path, edgeLengthMm: v } }

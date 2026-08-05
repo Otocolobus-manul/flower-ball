@@ -44,6 +44,11 @@ export interface SpineSpan {
 
 export interface StripLayoutInput {
   readonly segmentLengthsMm: readonly number[];
+  /**
+   * 每个拐角的外角，**带符号**（以纸面法向为基准，由 `plan.ts` 逐角算出）。
+   * 凸多边形处处同号；尖角多边形的凹角是反号的，它与「平折翻面」带来的
+   * 交替号相乘，最终折线朝同一边倾斜——这正是尖角折得出来的原因。
+   */
   readonly turnAnglesRad: readonly number[];
   readonly widthMm: number;
   readonly glueTabMm: number;
@@ -88,6 +93,8 @@ export function buildStripLayout(input: StripLayoutInput): StripLayout {
   const creases: StripCrease[] = [];
   let pos = seg[0] / 2;
   for (let k = 0; k < turns.length; k++) {
+    // 交替号来自「每次平折都把纸带翻面」；折角本身的符号来自拐角是凸还是凹。
+    // 两者相乘才是折线在纸上的倾向：凸多边形得到交替倾斜，尖角多边形得到同向倾斜。
     const sign = k % 2 === 0 ? 1 : -1;
     creases.push({
       atMm: pos,

@@ -62,8 +62,16 @@ export interface PolygonPath {
 /** `strip-frame` 能用的平面闭合路径 */
 export type FramePath = RegularPolygonPath | PolygonPath;
 
-/** `skeletal-module` 支持的骨架 */
-export type SkeletonSolid = 'tetrahedron';
+/**
+ * `skeletal-module` 支持的骨架（06-form-space.md §10 第 3 条）。
+ *
+ * 写成数组而不是裸联合类型，是为了让文档校验能对着同一份清单检查——
+ * 两处各写一份的话，加一个骨架时总会漏掉校验那一份。
+ * 各自在十二面体旋转群下的轨道大小（5 / 5 / 5 / 1）由 `skeleton.test.ts` 固化。
+ */
+export const SKELETON_SOLIDS = ['tetrahedron', 'cube', 'octahedron', 'icosahedron'] as const;
+
+export type SkeletonSolid = (typeof SKELETON_SOLIDS)[number];
 
 /**
  * 多面体棱骨架：每条棱是一条独立的直纸带，顶点处靠端头折片互锁。

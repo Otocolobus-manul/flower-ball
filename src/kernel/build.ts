@@ -22,7 +22,9 @@ import { measureClearance, type ClearanceReport } from './clearance.ts';
 import { analyzeCompound, formatFamilyHistogram, type CompoundReport } from './compound.ts';
 import { buildRibbonMesh, buildRibbonOutline, type RibbonMesh, type RibbonOutline } from './ribbon.ts';
 import { hasErrors, type Diagnostic } from './diagnostics.ts';
-import { frameRotationalOrder, type UnitGeometry } from './stripFrame.ts';
+import {
+  framePlanarSelfIntersections, frameRotationalOrder, type UnitGeometry,
+} from './stripFrame.ts';
 import { DEG, type Vec3 } from './math.ts';
 
 /** 闭环 frame 首尾一致的容差（弧度） */
@@ -189,6 +191,25 @@ export function buildModel(doc: PaperBallDocument): DerivedModel {
         hint: '增大宽度或降低 FabricationProfile 的下限（需实物验证）',
       });
     }
+    // 单元在自身平面内自交（06-form-space.md §10 第 1 条）。
+    // {p/q} 星形框就是这种情况：交点处两条纸带是同一个平面上的两条线，
+    // 标称分离量恰好是 0，山脊朝外时无论纸带多窄都让不开。
+    // 这不是「净空不够」——它没有可调的参数，所以在这里就直接判死，
+    // 而不是让它走到最后以一句 vfold/outward-infeasible 出现。
+    if (unit.family === 'strip-frame') {
+      const selfCrossings = framePlanarSelfIntersections(unit.path);
+      if (selfCrossings > 0) {
+        diagnostics.push({
+          code: 'unit/self-intersecting',
+          severity: 'error',
+          confidence: 'checked',
+          message: `单元「${unit.label}」在自身平面内自交 ${selfCrossings} 处：`
+            + '交点上两条纸带的标称分离量是 0，V 折让不开（位移只作用于预览）',
+          hint: '要星形外观请改用尖角多边形（顶点交替落在内外两个半径上的简单闭合多边形）；'
+            + '{p/q} 里 gcd(p,q) > 1 的复合星形请拆成同一族的多层多边形，每层一个相位',
+        });
+      }
+    }
   }
   // 轨道相容律（06-form-space.md §3）：锚点轴阶 n 不整除边数 p 时，
   // 同一个锚点上会留下 n 份互相旋转的副本，实例数从锚点数跳到群阶。
@@ -290,6 +311,28 @@ export function buildModel(doc: PaperBallDocument): DerivedModel {
       crossingKeys: [...worst.crossingKeys],
       instanceIds: [...affected].map((i) => instances[i]?.id).filter(Boolean) as string[],
       hint: '增大径向偏移、减小纸带宽度或减少交叉密度',
+    });
+  }
+  // 两条不同实例的中心线真的相交（06-form-space.md §10 第 3 条）。
+  // 五个互穿立方体、五个互穿八面体就是这样：它们的棱在标称位置上两两相交，
+  // 距离恰好是 0，任何纸带宽度都让不开。这是**构型本身**的性质，
+  // 不是「净空差一点」，所以要单独说清楚——否则用户会一直去调宽度。
+  // 单元自身平面内的自交由 unit/self-intersecting 负责，这里只看跨实例的。
+  const intersecting = crossings.filter((c) => c.a !== c.b && c.distanceMm < 1e-6);
+  if (intersecting.length > 0) {
+    const pairs = new Set(intersecting.map((c) => `${c.a}|${c.b}`));
+    diagnostics.push({
+      code: 'collision/centerlines-intersect',
+      severity: 'error',
+      confidence: 'checked',
+      message: `${pairs.size} 对实例的中心线在 ${intersecting.length} 处真正相交（距离 0）：`
+        + '这个构型在任何纸带宽度下都做不出来，调宽度或 V 折都没有用',
+      instanceIds: [instances[intersecting[0].a]?.id, instances[intersecting[0].b]?.id]
+        .filter(Boolean) as string[],
+      point: intersecting[0].pa,
+      hint: '改变相位、尺寸或轴距把中心线分开；'
+        + '直接由现成多面体的棱派生的骨架（立方体、八面体）在十二面体群下必然落在这里，'
+        + '要避开它需要「一条一般位置的棱在群作用下的轨道」，那是另一种单元',
     });
   }
   const overlapViolations = clearance.violations.filter((v) => v.kind === 'non-design-overlap');

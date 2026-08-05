@@ -7,6 +7,7 @@
 import { expect, it } from 'vitest';
 import {
   createCompoundDocument, createDefaultDocument, createFitDocument, createRhombiDocument,
+  createSpikedDocument,
 } from '../domain/document.ts';
 import { buildModel } from '../kernel/build.ts';
 import { buildFabricationPlan } from '../fabrication/plan.ts';
@@ -59,6 +60,10 @@ it('组合预设的数值金标准（内层 12 五边形 + 外层 20 三角形�
 
 it('三十个互穿菱形的数值金标准（第一个非正多边形单元）', () => {
   expect(summarize(createRhombiDocument())).toMatchSnapshot();
+});
+
+it('二十个尖角三角形的数值金标准（尖角造型 = 能折的那种星）', () => {
+  expect(summarize(createSpikedDocument())).toMatchSnapshot();
 });
 
 it('关闭交织后的金标准（用于对比位移与净空的影响）', () => {

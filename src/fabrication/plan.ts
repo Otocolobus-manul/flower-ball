@@ -12,7 +12,7 @@ import type { UnitInstance } from '../kernel/placement.ts';
 import { countBySeverity, type Diagnostic } from '../kernel/diagnostics.ts';
 import { familyAssemblyOrder } from '../kernel/compound.ts';
 import { hashSeed } from '../domain/rng.ts';
-import { distance, dot, normalize, scale as vscale, sub, type Vec3 } from '../kernel/math.ts';
+import { cross, distance, dot, normalize, scale as vscale, sub, type Vec3 } from '../kernel/math.ts';
 import {
   buildStripLayout, creaseEndpoints, type StripLayout, type StripPiece,
 } from './stripTemplate.ts';
@@ -74,11 +74,16 @@ function instanceRecipe(
   for (let i = 0; i < segCount; i++) {
     segmentLengthsMm.push(distance(pts[i], pts[(i + 1) % n]));
   }
-  // 闭合回路每段后面都有一个拐角；开口纸带只有内部拐角（段数 − 1）
+  // 闭合回路每段后面都有一个拐角；开口纸带只有内部拐角（段数 − 1）。
+  // 折角带符号，基准是实例的纸面法向：凸多边形处处同号（与旧的 acos 逐字相同），
+  // 但尖角多边形的**凹角**是反号的，模板必须把那一处的折线朝另一边倾斜，
+  // 否则折出来的是另一个形状（06-form-space.md §10 第 2 条）。
   for (let i = 0; i < segCount - (closed ? 0 : 1); i++) {
     const dIn = normalize(sub(pts[(i + 1) % n], pts[i]));
     const dOut = normalize(sub(pts[(i + 2) % n], pts[(i + 1) % n]));
-    turnAnglesRad.push(Math.acos(Math.max(-1, Math.min(1, dot(dIn, dOut)))));
+    turnAnglesRad.push(
+      Math.atan2(dot(cross(dIn, dOut), instance.planeNormal), dot(dIn, dOut)),
+    );
   }
   // 闭合回路的模板可以从任一段开始，所以用旋转归一化的循环键；
   // 开口纸带有确定的两端，只做「正向 / 反向」归一化。
@@ -245,13 +250,22 @@ function buildTemplates(
         errors.push(`单元「${recipe.unit.label}」的节点类型 ${joint.kind} 没有注册制作配方`);
         return;
       }
-      const vertexAngle = skeletonSpec(
-        (recipe.unit as { path: PolyhedralSkeletonPath }).path,
-      ).vertexEdgeAngleRad;
+      const spec = skeletonSpec((recipe.unit as { path: PolyhedralSkeletonPath }).path);
+      const vertexAngle = spec.vertexEdgeAngleRad;
       endTab = {
         lengthMm: joint.tabLengthMm,
         creaseAngleRad: jointRecipe.tabCreaseAngleRad(vertexAngle),
       };
+      // 折片互锁的配方是按「顶点上三条纸带互相压住」写的（四面体、立方体）。
+      // 八面体每个顶点 4 条、二十面体 5 条，折片仍能折出来，但锁不锁得住没有依据——
+      // 说出来，而不是让它以「可制作候选」的身份混过去。
+      if (spec.vertexDegree !== 3) {
+        warnings.push(
+          `${recipe.unit.label}：顶点上有 ${spec.vertexDegree} 条纸带汇聚，`
+          + '而折片互锁配方是按 3 条（三角扣）写的；折片角度按最小相邻棱夹角给出，'
+          + '能不能锁住必须实物验证。',
+        );
+      }
       if (joint.tabLengthMm < jointRecipe.minTabLengthMm(width)) {
         warnings.push(
           `${recipe.unit.label}：折片 ${joint.tabLengthMm} mm 短于建议下限 `

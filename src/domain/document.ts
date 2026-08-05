@@ -4,6 +4,7 @@
  */
 import {
   SCHEMA_VERSION,
+  SKELETON_SOLIDS,
   type PaperBallDocument,
   type SkeletalModuleUnit,
   type StripFrameUnit,
@@ -349,6 +350,79 @@ export function createRhombiDocument(seed = 'rhombi-001'): PaperBallDocument {
   };
 }
 
+/**
+ * 20 个尖角三角形（06-form-space.md §10 第 2 条）。
+ *
+ * 参考照片外层那种「三角形每个角伸出长尖」的外观。它**不是** {p/q} 星形：
+ * 星形多边形在自身平面内自交，交点处两条纸带的标称分离量恰好是 0，
+ * 山脊朝外时怎么都让不开（`unit/self-intersecting`）。尖角多边形是
+ * **简单闭合曲线**——6 个顶点交替落在外半径 38.4 mm 与内半径 16 mm 上，
+ * 6 条边等长，凹角是真凹的（尖角比 2.4 > 拉直阈值 1/cos60° = 2）。
+ *
+ * 旋转对称阶是 **3 不是 6**：尖角数才是对称阶，所以它落在 3 次顶点轴上
+ * 折叠成 20 份。参数 (φ = 20°, d = 0.975, 尖角比 2.4) 由扫描选出，
+ * 目标函数仍是二分出来的最大纸带宽。
+ *
+ * **它比默认花球还好折**：同样用 5 mm 下限的纸带，默认 12 五边形要做到
+ * 成品半径 45 mm 才折得出来，这个只要 33 mm——尖角互相插进去之后，
+ * 杆件之间反而空得多。这是 §5.3 那张表上没有的一档。
+ */
+export function createSpikedDocument(seed = 'spiked-001'): PaperBallDocument {
+  const now = new Date().toISOString();
+  const circumradiusMm = 48;
+  const base = createDefaultDocument(seed);
+  const baseUnit = base.units[0] as StripFrameUnit;
+  // spikedPolygonPath(3, …, 2.4) 的等价写法：尖角在 0/120/240°，凹角在中间且半径小 2.4 倍。
+  // 这里展开写是因为 domain/ 不依赖 kernel/；`polygon.test.ts` 对着构造函数复核。
+  const outer = 38.4;
+  const inner = outer / 2.4;
+  const verticesMm: [number, number][] = [];
+  for (let j = 0; j < 3; j++) {
+    const a = (2 * Math.PI * j) / 3;
+    const b = a + Math.PI / 3;
+    verticesMm.push([outer * Math.cos(a), outer * Math.sin(a)]);
+    verticesMm.push([inner * Math.cos(b), inner * Math.sin(b)]);
+  }
+  const unit: StripFrameUnit = {
+    ...baseUnit,
+    id: 'unit_spiked_triangle',
+    label: '尖角三角形纸带框',
+    path: { kind: 'polygon', verticesMm },
+    strip: { ...baseUnit.strip, widthMm: 5.5 },
+  };
+  return {
+    ...base,
+    id: newId('design'),
+    name: '二十个尖角三角形',
+    createdAt: now,
+    updatedAt: now,
+    carrier: { family: 'dodecahedron', circumradiusMm },
+    units: [unit],
+    placements: [{
+      id: 'placement_spikes',
+      label: '尖角三角形',
+      anchorDomain: 'vertices',
+      symmetry: 'icosahedral-rotation',
+      anchorFilter: [],
+      colorOffset: 0,
+      layers: [{
+        id: 'layer_spikes',
+        unitId: unit.id,
+        scale: 1,
+        // d = 0.975：顶点锚点半径就是 R，所以偏移 = (0.975 − 1) R
+        radialOffsetMm: -0.025 * circumradiusMm,
+        // 相位周期是 360/3 = 120°（旋转对称阶 3），不是 60°
+        phaseDeg: 20,
+        handedness: 'right',
+        colorIndex: 4,
+        colorPerGroup: false,
+      }],
+    }],
+    // §6：复合体的上下关系是几何给定的
+    weave: { ...base.weave, mode: 'none' },
+  };
+}
+
 export function touchDocument(doc: PaperBallDocument): PaperBallDocument {
   return { ...doc, updatedAt: new Date().toISOString() };
 }
@@ -388,7 +462,10 @@ export function validateDocument(value: unknown): PaperBallDocument {
     unitIds.add(unit.id);
     if (unit.family === 'skeletal-module') {
       require(unit.path.kind === 'polyhedral-skeleton', 'skeletal-module 需要 polyhedral-skeleton 路径');
-      require(unit.path.solid === 'tetrahedron', `未支持的骨架: ${unit.path.solid}`);
+      require(
+        (SKELETON_SOLIDS as readonly string[]).includes(unit.path.solid),
+        `未支持的骨架: ${unit.path.solid}`,
+      );
       require(unit.joint?.kind === 'vertex-tab-lock', `单元 ${unit.id} 的节点类型未实现`);
       require(unit.joint.tabLengthMm > 0, '端头折片长度需为正');
     } else if (unit.path.kind === 'regular-polygon') {

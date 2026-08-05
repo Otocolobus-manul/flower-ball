@@ -4,7 +4,7 @@ import {
 } from '../../storage/projects.ts';
 import {
   createCompoundDocument, createDefaultDocument, createFitDocument, createRhombiDocument,
-  documentFromJson, documentToJson,
+  createSpikedDocument, documentFromJson, documentToJson,
 } from '../../domain/document.ts';
 import { downloadText, pickTextFile, slugify } from '../../storage/files.ts';
 import { replaceDocument, saveCurrentProject, setStatus, useAppState } from '../store.ts';
@@ -66,6 +66,13 @@ export function ProjectsPanel(): JSX.Element {
             title="30 个互穿菱形：第一个非正多边形单元，旋转对称阶 2 决定它只在 2 次棱轴上折叠"
           >
             新建（三十个互穿菱形）
+          </button>
+          <button
+            type="button"
+            onClick={() => replaceDocument(createSpikedDocument(`spiked-${Date.now().toString(36)}`), '新建尖角')}
+            title="20 个尖角三角形：顶点交替落在内外两个半径上的简单闭合框，比默认花球还好折"
+          >
+            新建（二十个尖角三角形）
           </button>
           <button
             type="button"
