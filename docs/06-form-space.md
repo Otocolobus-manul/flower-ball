@@ -43,6 +43,8 @@
 | §13.7 写回 | `kernel/fusion.ts` 的 `rewriteFusedDocument` / `symmetrizeComponent`；`domain/types.ts` 的 `SkeletonGraphPath` |
 | §13.7 的 UI | `ui/panels/DiagnosticsPanel.tsx` 的 `FuseButton`（挂在那条诊断上） |
 | §13 的固化断言 | `test/fusion.test.ts` |
+| §2 坐标的 UI 与合法带 | `generator/legality.ts`：`readCoords` / `writeCoords` / `judge` / `scanAxis`；`ui/components/CoordSlider.tsx` |
+| 合法带的固化断言 | `test/legality.test.ts` |
 
 ## 0. 结论先行
 

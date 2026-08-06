@@ -281,3 +281,41 @@ button.ghost { background: none; color: var(--muted); }
 @media (max-width: 1280px) {
   .app-body { grid-template-columns: 300px 1fr 300px; }
 }
+
+/* 合法带（06-form-space.md §5）：滑轨底下沿这根轴扫出来的可行区 */
+.coord-field .field-label em { display: flex; gap: 6px; align-items: baseline; }
+.coord-field .derived { color: var(--muted); font-size: 10px; }
+.legality-band {
+  position: relative;
+  display: flex;
+  align-items: flex-end;
+  gap: 1px;
+  height: 22px;
+  margin-bottom: 2px;
+  padding: 1px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  overflow: hidden;
+}
+.legality-cell { flex: 1 1 0; min-width: 0; border-radius: 1px; }
+/* 合法：高度 = 间距比（越高越好折）。不合法：填满整格，用颜色区分原因 */
+.legality-cell.legal { background: #3aa17e; }
+.legality-cell.orbit { height: 100%; background: #7a2230; }
+.legality-cell.touching { height: 100%; background: #c0392b; }
+.legality-cell.corner { height: 100%; background: #c07a2b; }
+.legality-cell.unlinked { height: 100%; background: #4a5058; }
+.legality-cursor {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  margin-left: -1px;
+  background: #ffffff;
+  box-shadow: 0 0 3px rgba(0, 0, 0, 0.8);
+  pointer-events: none;
+}
+.band-summary { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-top: 3px; }
+.band-summary .ok { color: var(--ok); }
+.band-summary .bad { color: var(--warning); }
+.band-summary button { padding: 1px 6px; font-size: 10.5px; }

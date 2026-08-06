@@ -1,4 +1,6 @@
 import { NumberField, Section, SelectField } from '../components/Field.tsx';
+import { CoordSlider } from '../components/CoordSlider.tsx';
+import { readCoords, writeCoords, type LayerCoords } from '../../generator/legality.ts';
 import {
   activeLayer, activePlacement, applyDocument, selectInstance, selectLayer, selectPlacement, useAppState,
 } from '../store.ts';
@@ -225,6 +227,12 @@ export function DesignPanel(): JSX.Element {
     ? Math.hypot(...anchors[0].origin)
     : doc.carrier.circumradiusMm;
   const foldedSides = compatibleSides(placement.anchorDomain, 3, 10);
+  // (φ, s, d) 是形状空间里有意义的坐标（06-form-space.md §2），毫米值是它的派生读数。
+  // 目录里那些扫描选出来的点全是用它们记的，直接照着填就行，不必先手算一遍。
+  const coords = readCoords(doc, placementIndex, layerIndex);
+  const setCoords = (next: LayerCoords, label: string): void => {
+    applyDocument((d) => writeCoords(d, placementIndex, layerIndex, next), label);
+  };
   // 相位周期是 360/（单元自身的旋转对称阶）：菱形转 180° 就回到自己，周期是 180° 不是 90°
   const skeleton = isSkeletonPath(unit.path) ? unit.path : null;
   const frameOrder = skeleton ? 1 : frameRotationalOrder(unit.path as FramePath);
@@ -690,48 +698,65 @@ export function DesignPanel(): JSX.Element {
               + '注意每多一层最小杆间距只会变小，球因此要做得更大。'}
           </p>
         )}
-        <NumberField
-          label="相位"
-          unit="°"
-          value={layer.phaseDeg}
-          // carrier 锚点是整块母体，没有「法向」可言：绕 Z 转相位或沿 Z 平移都会
-          // 破坏单元与母体的对齐，document.ts 直接拒绝非零值。以前这两个字段照样
-          // 可拖，拖了之后保存才报错；现在直接禁掉并说明原因。
-          disabled={placement.anchorDomain === 'carrier'}
-          min={0}
-          max={phasePeriodDeg}
-          // 0.01°：融合点（§13）落在相位上是一个精确值，例如 20 三角形并成 5 个四面体
-          // 是 φ ≈ 37.761°。步长 0.5° 时它既调不到、读数还会被截成 37.8。
-          step={0.01}
-          hint={`绕锚点轴旋转，周期 360/${frameOrder}（单元的旋转对称阶）= ${phasePeriodDeg.toFixed(1)}°；`
-            + '同一尺寸下相位相反的两个点是互为镜像的两个形状，不是同一形状的微调'}
-          onChange={(v) => applyDocument((d) => withLayer(d, placementIndex, layerIndex, (l) => ({ ...l, phaseDeg: v })), '修改相位')}
-        />
-        <NumberField
-          label="径向偏移"
-          unit="mm"
-          value={layer.radialOffsetMm}
-          disabled={placement.anchorDomain === 'carrier'}
-          min={-Math.round(anchorRadiusMm)}
-          max={Math.round(doc.carrier.circumradiusMm)}
-          step={0.1}
-          hint={placement.anchorDomain === 'carrier'
-            ? 'carrier 锚点是整块母体（锚点半径 0）：单元已经按母体坐标系画好，'
-              + '平移会破坏对齐，这一档只能是 0。要调轴距请换到面 / 顶点 / 棱锚点'
-            : `相对锚点（半径 ${anchorRadiusMm.toFixed(1)} mm）；`
-              + `轴距 d = ${((layer.radialOffsetMm + anchorRadiusMm) / doc.carrier.circumradiusMm).toFixed(3)}`
-              + `（0 = 单元平面过球心，1 = 外接球）。深 d 区（d ≈ 1/3）是单元真正互穿的那一档`}
-          onChange={(v) => applyDocument((d) => withLayer(d, placementIndex, layerIndex, (l) => ({ ...l, radialOffsetMm: v })), '修改径向偏移')}
-        />
-        <NumberField
-          label="层缩放"
-          value={layer.scale}
-          min={0.4}
-          max={1.8}
-          step={0.01}
-          hint="只缩放路径；纸带宽度是材料属性，不随之缩放"
-          onChange={(v) => applyDocument((d) => withLayer(d, placementIndex, layerIndex, (l) => ({ ...l, scale: v })), '修改层缩放')}
-        />
+        {coords && placement.anchorDomain !== 'carrier' ? (
+          <>
+            <CoordSlider
+              label="相位 φ"
+              unit="°"
+              value={coords.phaseDeg}
+              min={0}
+              max={phasePeriodDeg}
+              // 0.01°：融合点（§13）落在相位上是一个精确值，例如 20 三角形并成
+              // 5 个四面体是 φ ≈ 37.761°。步长 0.5° 时它既调不到、读数还会被截成 37.8。
+              step={0.01}
+              digits={2}
+              doc={doc}
+              placementIndex={placementIndex}
+              layerIndex={layerIndex}
+              axis="phaseDeg"
+              hint={`周期 360/${frameOrder}（单元的旋转对称阶）= ${phasePeriodDeg.toFixed(1)}°；`
+                + '同一尺寸下相位相反的两个点是互为镜像的两个形状，不是同一形状的微调'}
+              onChange={(v) => setCoords({ ...coords, phaseDeg: v }, '修改相位')}
+            />
+            <CoordSlider
+              label="尺寸 s"
+              value={coords.sizeFactor}
+              min={0.2}
+              max={1.6}
+              step={0.001}
+              digits={4}
+              derived={`边长 ${nominalEdgeLengthMm(unit.path).toFixed(1)} mm`}
+              doc={doc}
+              placementIndex={placementIndex}
+              layerIndex={layerIndex}
+              axis="sizeFactor"
+              hint={'单元外接半径 / 母体外接半径。与母体大小无关，所以可以直接照着'
+                + '「参数配置目录」填；毫米边长是它的派生读数'}
+              onChange={(v) => setCoords({ ...coords, sizeFactor: v }, '修改尺寸')}
+            />
+            <CoordSlider
+              label="轴距 d"
+              value={coords.distanceFactor}
+              min={0}
+              max={1.4}
+              step={0.001}
+              digits={4}
+              derived={`径向偏移 ${layer.radialOffsetMm.toFixed(1)} mm`}
+              doc={doc}
+              placementIndex={placementIndex}
+              layerIndex={layerIndex}
+              axis="distanceFactor"
+              hint={`单元平面到球心的距离 / R。0 = 过球心，${(anchorRadiusMm / doc.carrier.circumradiusMm).toFixed(3)} = 贴在锚点上，1 = 外接球。`
+                + '**d 才是「交错还是套着」的旋钮**：深 d 区（d ≈ 1/3）单元切进球心附近才谈得上互穿'}
+              onChange={(v) => setCoords({ ...coords, distanceFactor: v }, '修改轴距')}
+            />
+          </>
+        ) : (
+          <p className="hint">
+            carrier 锚点是整块母体（锚点半径 0）：单元已经按母体坐标系画好，
+            相位与径向偏移必须为 0，尺寸就是上面那个棱长。要调这三个坐标请换到面 / 顶点 / 棱锚点。
+          </p>
+        )}
         <SelectField
           label="手性"
           value={layer.handedness}
