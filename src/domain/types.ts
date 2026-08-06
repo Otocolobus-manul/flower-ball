@@ -11,7 +11,7 @@ import type { AnchorDomain } from '../kernel/anchors.ts';
 import type { CarrierFamily } from '../kernel/carriers.ts';
 import type { SymmetryGroupId } from '../kernel/symmetry.ts';
 
-export const SCHEMA_VERSION = '0.5.0';
+export const SCHEMA_VERSION = '0.6.0';
 
 export type Handedness = 'left' | 'right';
 
@@ -84,8 +84,42 @@ export interface PolyhedralSkeletonPath {
   readonly edgeLengthMm: number;
 }
 
+/** 单元局部空间里的一点（mm） */
+export type Point3Mm = readonly [number, number, number];
+
+/**
+ * 一般棱骨架：顶点与棱**显式给出**，不要求是柏拉图立体（06-form-space.md §13）。
+ *
+ * 为什么需要它：融合检测能从平面框族里**推导**出多回路刚体
+ * （20 个三角形在一个特定参数点上并成 5 个四面体），而 `PolyhedralSkeletonPath`
+ * 只认 4 个硬编码立体，装不下推导结果。硬编码那份因此降格成校验集——
+ * 用这里的顶点表写出来的正四面体必须与它逐项吻合（`skeleton.test.ts` 守着）。
+ *
+ * 约定：顶点在单元局部坐标里（mm），棱是顶点下标对；不要求连通，
+ * 但每个顶点至少要落在一条棱上，孤立点会被文档校验拒绝。
+ * 尺寸直接写在坐标里，没有单独的 `edgeLengthMm`——一般图上各棱可以不等长，
+ * 存一个标量只会多出一个可能与顶点表不一致的真相（与 `PolygonPath` 同一个理由）。
+ */
+export interface SkeletonGraphPath {
+  readonly kind: 'skeleton-graph';
+  readonly verticesMm: readonly Point3Mm[];
+  readonly edges: readonly (readonly [number, number])[];
+}
+
+/** `skeletal-module` 能用的骨架路径 */
+export type SkeletonPath = PolyhedralSkeletonPath | SkeletonGraphPath;
+
+/**
+ * 骨架路径判别式。加 `skeleton-graph` 时全仓库有六处写着
+ * `path.kind === 'polyhedral-skeleton'`，其中每一处的真实意图都是「这是不是骨架」；
+ * 逐处改成两项或运算迟早会漏掉一处，而漏掉的后果是骨架被当成平面框去建几何。
+ */
+export function isSkeletonPath(path: UnitPath): path is SkeletonPath {
+  return path.kind === 'polyhedral-skeleton' || path.kind === 'skeleton-graph';
+}
+
 /** M2 会加入 { kind: 'star-polygon', p, q } 等，因此这里保持可辨识联合 */
-export type UnitPath = FramePath | PolyhedralSkeletonPath;
+export type UnitPath = FramePath | SkeletonPath;
 
 /**
  * V 折的折向策略。
@@ -138,7 +172,7 @@ export interface SkeletalModuleUnit {
   readonly id: string;
   readonly family: 'skeletal-module';
   readonly label: string;
-  readonly path: PolyhedralSkeletonPath;
+  readonly path: SkeletonPath;
   readonly strip: StripSpec;
   readonly joint: JointSpec;
   readonly ports: readonly Port[];

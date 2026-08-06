@@ -5,7 +5,7 @@ import {
 import type {
   FramePath, Handedness, PaperBallDocument, PaperSize, PlacementProgram, SkeletonSolid, UnitProgram,
 } from '../../domain/types.ts';
-import { SKELETON_SOLIDS } from '../../domain/types.ts';
+import { SKELETON_SOLIDS, isSkeletonPath } from '../../domain/types.ts';
 import { newId } from '../../domain/document.ts';
 import { CARRIER_FAMILIES, buildCarrier } from '../../kernel/carriers.ts';
 import {
@@ -226,11 +226,12 @@ export function DesignPanel(): JSX.Element {
     : doc.carrier.circumradiusMm;
   const foldedSides = compatibleSides(placement.anchorDomain, 3, 10);
   // 相位周期是 360/（单元自身的旋转对称阶）：菱形转 180° 就回到自己，周期是 180° 不是 90°
-  const frameOrder = unit.path.kind === 'polyhedral-skeleton' ? 1 : frameRotationalOrder(unit.path);
+  const skeleton = isSkeletonPath(unit.path) ? unit.path : null;
+  const frameOrder = skeleton ? 1 : frameRotationalOrder(unit.path as FramePath);
   const phasePeriodDeg = unit.family === 'strip-frame' ? 360 / frameOrder : 360;
-  const frameShape = unit.path.kind === 'polyhedral-skeleton' ? 'custom' : frameShapeOf(unit.path);
-  const spikeParams = unit.path.kind === 'polyhedral-skeleton' ? null : spikedPolygonParams(unit.path);
-  const starParams = unit.path.kind === 'polyhedral-skeleton' ? null : starPolygonParams(unit.path);
+  const frameShape = skeleton ? 'custom' : frameShapeOf(unit.path as FramePath);
+  const spikeParams = skeleton ? null : spikedPolygonParams(unit.path as FramePath);
+  const starParams = skeleton ? null : starPolygonParams(unit.path as FramePath);
   // 相容律读的是旋转对称阶而不是顶点数（06-form-space.md §3），四种形态共用这句提示
   const orbitHint = `${frameOrder} 阶旋转对称 · `
     + (isOrbitFolded(placement.anchorDomain, frameOrder)
@@ -289,10 +290,17 @@ export function DesignPanel(): JSX.Element {
           ? '多面体棱骨架：每条棱一条直纸带，顶点靠端头折片互锁。'
           : '平面闭合纸带框：正多边形、菱形、尖角多边形与 {p/q} 星形，都由同一组顶点表达。'}
       >
-        {unit.family === 'skeletal-module' && (
+        {skeleton?.kind === 'skeleton-graph' && (
+          <p className="hint">
+            {`一般棱骨架：${skeleton.verticesMm.length} 个顶点、${skeleton.edges.length} 条棱，`
+              + '顶点与棱由文档显式给出（多半是从融合结果写回来的）。'
+              + '它没有"换一个柏拉图立体"这种编辑方式——形状就是那张表本身。'}
+          </p>
+        )}
+        {skeleton?.kind === 'polyhedral-skeleton' && (
           <SelectField
             label="骨架"
-            value={unit.path.solid}
+            value={skeleton.solid}
             options={SKELETON_SOLIDS.map((solid) => ({
               value: solid,
               label: `${SKELETON_LABELS[solid]} · ${skeletonEdgeCount(solid)} 条棱`,

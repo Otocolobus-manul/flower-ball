@@ -9,13 +9,15 @@
  * （顶点数、棱数、度数、棱长、回路秩、外接半径）。
  */
 import { describe, expect, it } from 'vitest';
-import { createDefaultDocument, createFitDocument } from '../domain/document.ts';
+import { createDefaultDocument, createFitDocument, validateDocument } from '../domain/document.ts';
 import { buildCarrier } from '../kernel/carriers.ts';
 import { buildPlacements } from '../kernel/placement.ts';
 import { skeletonSpec } from '../kernel/skeleton.ts';
 import {
-  componentDegrees, componentEdgeLengths, cycleBasis, fuseInstances,
+  componentDegrees, componentEdgeLengths, cycleBasis, fuseInstances, isRewriteFailure,
+  rewriteFusedDocument,
 } from '../kernel/fusion.ts';
+import { buildFabricationPlan } from '../fabrication/plan.ts';
 import { linkingNumber } from '../kernel/linking.ts';
 import { buildModel } from '../kernel/build.ts';
 import type { PaperBallDocument } from '../domain/types.ts';
@@ -355,5 +357,108 @@ describe('§13 回路基', () => {
     const cycles = cycleBasis([...tetra], [[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]]);
     expect(cycles).toHaveLength(3);
     expect(cycles.map((c) => c.length)).toEqual([3, 3, 3]);
+  });
+});
+
+describe('§13.7 写回：把融合结果变成一份不再画重的文档', () => {
+  it('20 个三角形写回成 5 份四面体骨架，30 根杆各画一次', () => {
+    const { instances } = instancesAt(FIT_POINT);
+    const result = rewriteFusedDocument(docAt(FIT_POINT), instances);
+    expect(isRewriteFailure(result)).toBe(false);
+    if (isRewriteFailure(result)) return;
+
+    expect(result.componentCount).toBe(5);
+    // 60 条边 → 30 根杆：写回消掉了 30 条重复纸带
+    expect(result.stripCount).toBe(30);
+    expect(result.droppedStripCount).toBe(-10); // 20 个闭合框 → 30 条开口纸带
+    expect(result.maxDeviationMm).toBeLessThan(0.05);
+    // 轨道大小 = 群阶 / 稳定子阶 = 60 / 12 = 5。
+    // 对称化是**必须**的一步而不是修饰：检测出来的顶点是聚类近似（这里差 0.02 mm），
+    // 而轨道去重的签名步长是 1e-3 mm——不吸附的话稳定子那 12 个元素
+    // 各给出一份略微不同的点集，一份都并不掉，轨道从 5 份炸成 60 份。
+    expect(result.stabilizerOrder).toBe(12);
+    expect(result.symmetrizeShiftMm).toBeGreaterThan(1e-3);
+    expect(result.symmetrizeShiftMm).toBeLessThan(0.1);
+
+    const unit = result.doc.units[0];
+    expect(unit.family).toBe('skeletal-module');
+    expect(unit.path.kind).toBe('skeleton-graph');
+    if (unit.path.kind !== 'skeleton-graph') return;
+    expect(unit.path.verticesMm).toHaveLength(4);
+    expect(unit.path.edges).toHaveLength(6);
+    // 写回的文档必须是一份合法文档
+    expect(() => validateDocument(result.doc)).not.toThrow();
+
+    // 写回后不再有重复纸带，融合检测因此归零
+    const model = buildModel(result.doc);
+    expect(model.fusion.anyFusion).toBe(false);
+    expect(model.fusion.components).toHaveLength(5);
+    expect(model.metrics.instanceCount).toBe(30);
+    expect(model.diagnostics.some((d) => d.code === 'structure/components-fused')).toBe(false);
+    // 那条 collision/non-design（30 对重叠、侵入一整个纸带宽）也没有了
+    expect(model.diagnostics.some((d) => d.code === 'collision/non-design')).toBe(false);
+  });
+
+  it('写回结果与 FIT 预设是同一组杆件', () => {
+    const { carrier, instances } = instancesAt(FIT_POINT);
+    const result = rewriteFusedDocument(docAt(FIT_POINT), instances);
+    if (isRewriteFailure(result)) throw new Error(result.error);
+
+    const rewritten = buildPlacements(result.doc, carrier).instances;
+    const fit = buildPlacements(createFitDocument(), carrier).instances;
+    expect(rewritten).toHaveLength(30);
+    expect(fit).toHaveLength(30);
+
+    let worst = 0;
+    for (const a of rewritten) {
+      const best = Math.min(...fit.map((b) => Math.min(
+        Math.max(distance(a.points[0], b.points[0]), distance(a.points[1], b.points[1])),
+        Math.max(distance(a.points[0], b.points[1]), distance(a.points[1], b.points[0])),
+      )));
+      worst = Math.max(worst, best);
+    }
+    // 残差来自两边各自的量化（formDocument 0.1 mm、FIT 预设 0.5 mm 棱长取整）
+    expect(worst).toBeLessThan(0.2);
+  });
+
+  it('写回的文档能走完制作链路：30 条纸带、5 种颜色', () => {
+    const { instances } = instancesAt(FIT_POINT);
+    const result = rewriteFusedDocument(docAt(FIT_POINT), instances);
+    if (isRewriteFailure(result)) throw new Error(result.error);
+
+    const model = buildModel(result.doc);
+    const plan = buildFabricationPlan(result.doc, model, { now: '2026-01-01T00:00:00.000Z' });
+    // BOM 不再翻倍：30 条纸带（写回前是 20 个框、每根杆两条纸带）
+    expect(plan.billOfMaterials.reduce((n, b) => n + b.quantity, 0)).toBe(30);
+    expect(new Set(model.instances.map((i) => i.colorIndex)).size).toBe(5);
+    expect(plan.validationSummary.level).not.toBe('preview-only');
+  });
+
+  it('不融合的文档拒绝写回，而不是硬造一个单元出来', () => {
+    const doc = createDefaultDocument();
+    const carrier = buildCarrier(doc.carrier.family, doc.carrier.circumradiusMm);
+    const result = rewriteFusedDocument(doc, buildPlacements(doc, carrier).instances);
+    expect(isRewriteFailure(result)).toBe(true);
+    if (!isRewriteFailure(result)) return;
+    expect(result.error).toContain('不需要写回');
+  });
+
+  /**
+   * 写回依赖一个几何事实：分量在对称群下构成**一条**轨道。
+   * 它对 FIT 成立，但不是所有融合结果都成立——所以写回是「建完再验」的，
+   * 而不是假设。这条用例把验证本身钉住：把群换成平凡群之后，
+   * 「取一份复制一圈」只会得到 1 份，验证必须发现并拒绝。
+   */
+  it('分量不构成一条轨道时拒绝写回，并说出原因', () => {
+    const { instances } = instancesAt(FIT_POINT);
+    const doc = docAt(FIT_POINT);
+    const crippled: PaperBallDocument = {
+      ...doc,
+      placements: doc.placements.map((p) => ({ ...p, symmetry: 'identity' as const })),
+    };
+    const result = rewriteFusedDocument(crippled, instances);
+    expect(isRewriteFailure(result)).toBe(true);
+    if (!isRewriteFailure(result)) return;
+    expect(result.error).toContain('轨道');
   });
 });

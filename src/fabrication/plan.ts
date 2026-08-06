@@ -3,7 +3,7 @@
  * 输入唯一源数据 + 派生几何，输出 FabricationPlan；SVG/PDF/步骤查看器都从它派生。
  */
 import type {
-  PaperBallDocument, PolyhedralSkeletonPath, UnitProgram, ValidationLevel,
+  PaperBallDocument, SkeletonPath, UnitProgram, ValidationLevel,
 } from '../domain/types.ts';
 import { skeletonSpec } from '../kernel/skeleton.ts';
 import { jointOf, jointRecipeFor } from './joints.ts';
@@ -33,6 +33,16 @@ interface InstanceRecipe {
   readonly turnAnglesRad: number[];
   /** 闭合回路（胶粘搭接）还是开口纸带（端头折片互锁） */
   readonly closed: boolean;
+  /**
+   * 开口纸带两端的折片基准角（弧度），顺序与 `segmentLengthsMm` 同向；闭合回路为 null。
+   *
+   * 为什么逐端存而不是整个单元一个值：一般骨架（`skeleton-graph`）上，
+   * 同一条棱的两端可以落在夹角不同的顶点上，不同棱之间更是如此。
+   * 用一个标量的话，模板上的折片角对大多数棱都是错的，而模板本身看不出来——
+   * 折片折歪了只有折到一半才发现。正多面体上 12 个值全相同，
+   * 于是这一档逐字退化回原来的写法（金标准快照因此零漂移）。
+   */
+  readonly endAnglesRad: readonly [number, number] | null;
 }
 
 /** 量化到明确的制造公差后再散列，避免浮点噪声阻止合并（02-algorithms.md §10.1） */
@@ -58,6 +68,17 @@ function normalizedCycle(lengths: readonly number[], turns: readonly number[]): 
     if (cand.join('|') < best.join('|')) best = cand;
   }
   return best;
+}
+
+/**
+ * 这条开口纸带两端的折片基准角。骨架单元的每个实例是单元的第 `loopIndex` 条棱
+ * （`buildSkeletonGeometry` 按 `spec.edges` 的顺序生成回路），所以直接查表。
+ */
+function endAnglesOf(unit: UnitProgram, instance: UnitInstance): readonly [number, number] | null {
+  if (unit.family !== 'skeletal-module' || instance.closed) return null;
+  const spec = skeletonSpec(unit.path as SkeletonPath);
+  const pair = spec.edgeEndAngleRad[instance.loopIndex];
+  return pair ? [pair[0], pair[1]] : null;
 }
 
 function instanceRecipe(
@@ -87,9 +108,12 @@ function instanceRecipe(
   }
   // 闭合回路的模板可以从任一段开始，所以用旋转归一化的循环键；
   // 开口纸带有确定的两端，只做「正向 / 反向」归一化。
+  // 折片角进形状键：两条同长同折角但两端夹角不同的棱是**两种片**，
+  // 不能合并成一个模板组。不进键的话它们会被合并，其中一半的折片角是错的。
+  const endAnglesRad = endAnglesOf(unit, instance);
   const shape = closed
     ? normalizedCycle(segmentLengthsMm, turnAnglesRad).join('|')
-    : normalizedOpen(segmentLengthsMm, turnAnglesRad);
+    : normalizedOpen(segmentLengthsMm, turnAnglesRad, endAnglesRad);
   const recipeKey = `rk_${hashSeed(
     unit.id,
     shape,
@@ -100,19 +124,56 @@ function instanceRecipe(
     doc.fabrication.paper,
   ).toString(36)}`;
   return {
-    recipeKey, unit, colorIndex: instance.colorIndex, segmentLengthsMm, turnAnglesRad, closed,
+    recipeKey,
+    unit,
+    colorIndex: instance.colorIndex,
+    segmentLengthsMm,
+    turnAnglesRad,
+    closed,
+    // 形状键做过正反归一化，端角也要跟着翻，否则同一条棱正着放和反着放会算成两种片
+    endAnglesRad: endAnglesRad && orientEndAngles(segmentLengthsMm, turnAnglesRad, endAnglesRad),
   };
 }
 
-/** 开口纸带的形状键：正反两个方向取字典序较小者 */
-function normalizedOpen(lengths: readonly number[], turns: readonly number[]): string {
+const angleToken = (rad: number): string => String(Math.round((rad * 180) / Math.PI / ANGLE_TOLERANCE_DEG));
+
+/** 开口纸带的正向 / 反向两串 token，端角挂在两头 */
+function openTokens(
+  lengths: readonly number[],
+  turns: readonly number[],
+  endAngles: readonly [number, number] | null,
+): { forward: string; backward: string } {
   const token = (l: number, t: number | undefined): string =>
-    `${Math.round(l / LENGTH_TOLERANCE_MM)}:${t === undefined ? '-' : Math.round((t * 180) / Math.PI / ANGLE_TOLERANCE_DEG)}`;
-  const forward = lengths.map((l, i) => token(l, turns[i])).join('|');
+    `${Math.round(l / LENGTH_TOLERANCE_MM)}:${t === undefined ? '-' : angleToken(t)}`;
+  const body = lengths.map((l, i) => token(l, turns[i])).join('|');
   const reversedLengths = [...lengths].reverse();
   const reversedTurns = [...turns].reverse();
-  const backward = reversedLengths.map((l, i) => token(l, reversedTurns[i])).join('|');
+  const bodyBack = reversedLengths.map((l, i) => token(l, reversedTurns[i])).join('|');
+  const head = endAngles ? `${angleToken(endAngles[0])}<` : '';
+  const tail = endAngles ? `>${angleToken(endAngles[1])}` : '';
+  const headBack = endAngles ? `${angleToken(endAngles[1])}<` : '';
+  const tailBack = endAngles ? `>${angleToken(endAngles[0])}` : '';
+  return { forward: `${head}${body}${tail}`, backward: `${headBack}${bodyBack}${tailBack}` };
+}
+
+/** 开口纸带的形状键：正反两个方向取字典序较小者 */
+function normalizedOpen(
+  lengths: readonly number[],
+  turns: readonly number[],
+  endAngles: readonly [number, number] | null = null,
+): string {
+  const { forward, backward } = openTokens(lengths, turns, endAngles);
   return forward < backward ? forward : backward;
+}
+
+/** 端角按形状键选中的方向摆正：键取了反向时端角也要对调 */
+function orientEndAngles(
+  lengths: readonly number[],
+  turns: readonly number[],
+  endAngles: readonly [number, number],
+): readonly [number, number] {
+  const { forward, backward } = openTokens(lengths, turns, endAngles);
+  return forward < backward ? endAngles : [endAngles[1], endAngles[0]];
 }
 
 function pieceToPaths(
@@ -242,7 +303,7 @@ function buildTemplates(
     const { recipe, instances } = groups.get(key)!;
     const width = recipe.unit.strip.widthMm;
     const joint = jointOf(recipe.unit);
-    let endTab: { lengthMm: number; creaseAngleRad: number } | undefined;
+    let endTab: { lengthMm: number; creaseAngleRad: readonly [number, number] } | undefined;
     if (joint) {
       const jointRecipe = jointRecipeFor(joint.kind);
       if (!jointRecipe) {
@@ -250,11 +311,17 @@ function buildTemplates(
         errors.push(`单元「${recipe.unit.label}」的节点类型 ${joint.kind} 没有注册制作配方`);
         return;
       }
-      const spec = skeletonSpec((recipe.unit as { path: PolyhedralSkeletonPath }).path);
-      const vertexAngle = spec.vertexEdgeAngleRad;
+      const spec = skeletonSpec((recipe.unit as { path: SkeletonPath }).path);
+      // 逐端角：recipe 里存的是这一组的两端角（形状键已经把方向摆正）。
+      // 没有（闭合回路混进来）时退回全局最小夹角——那是最保守的一档。
+      const ends = recipe.endAnglesRad ?? [spec.vertexEdgeAngleRad, spec.vertexEdgeAngleRad];
+      const vertexAngle = Math.min(ends[0], ends[1]);
       endTab = {
         lengthMm: joint.tabLengthMm,
-        creaseAngleRad: jointRecipe.tabCreaseAngleRad(vertexAngle),
+        creaseAngleRad: [
+          jointRecipe.tabCreaseAngleRad(ends[0]),
+          jointRecipe.tabCreaseAngleRad(ends[1]),
+        ] as const,
       };
       // 折片互锁的配方是按「顶点上三条纸带互相压住」写的（四面体、立方体）。
       // 八面体每个顶点 4 条、二十面体 5 条，折片仍能折出来，但锁不锁得住没有依据——

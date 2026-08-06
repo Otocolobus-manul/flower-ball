@@ -1,4 +1,5 @@
-import { selectInstance, useAppState } from '../store.ts';
+import { applyDocument, selectInstance, useAppState } from '../store.ts';
+import { isRewriteFailure, rewriteFusedDocument } from '../../kernel/fusion.ts';
 import type { ValidationLevel } from '../../domain/types.ts';
 import type { Diagnostic } from '../../kernel/diagnostics.ts';
 
@@ -96,6 +97,7 @@ export function DiagnosticsPanel(): JSX.Element {
                 {d.crossingKeys && d.crossingKeys.length > 0 && (
                   <p className="hint">冲突链：{d.crossingKeys.slice(0, 6).join(' → ')}</p>
                 )}
+                {d.code === 'structure/components-fused' && <FuseButton />}
               </div>
             ))}
           </div>
@@ -108,6 +110,37 @@ export function DiagnosticsPanel(): JSX.Element {
           {plan.validationSummary.caveats.map((c) => <li key={c}>{c}</li>)}
         </ul>
       </div>
+    </div>
+  );
+}
+
+/**
+ * 把融合结果写回成一个多回路单元（06-form-space.md §13.7）。
+ *
+ * 按钮放在诊断条目里而不是设计面板：它不是一个「参数」，而是对**当前这条诊断**的
+ * 回应——文档写法不对，这里是那条修法。写回会替换掉整份文档的单元与族，
+ * 所以失败时必须把原因显示出来而不是静默不动（`rewriteFusedDocument` 是自证的，
+ * 分量不构成一条轨道时它会拒绝而不是给出一份可疑的文档）。
+ */
+function FuseButton(): JSX.Element {
+  const doc = useAppState((s) => s.doc);
+  const model = useAppState((s) => s.model);
+  if (!model) return <></>;
+  const preview = rewriteFusedDocument(doc, model.instances);
+  if (isRewriteFailure(preview)) {
+    return <p className="hint">写回不可用：{preview.error}</p>;
+  }
+  return (
+    <div className="diagnostic-links">
+      <button
+        type="button"
+        onClick={() => applyDocument((d) => {
+          const r = rewriteFusedDocument(d, model.instances);
+          return isRewriteFailure(r) ? d : r.doc;
+        }, '写回融合单元')}
+      >
+        {`写回成 ${preview.componentCount} 份骨架单元（${preview.stripCount} 条纸带）`}
+      </button>
     </div>
   );
 }

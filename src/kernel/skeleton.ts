@@ -16,7 +16,7 @@
  * 与 `carriers.ts` 的 `facesFromNormals` 同一个理由——硬编码的表会撒谎，
  * 而这里撒谎的后果是折片折线角错了、顶点锁不上。
  */
-import type { PolyhedralSkeletonPath, SkeletonSolid } from '../domain/types.ts';
+import type { SkeletonPath, SkeletonSolid } from '../domain/types.ts';
 import { dot, normalize, scale, sub, add, distance, length, type Vec3 } from './math.ts';
 
 export interface SkeletonSpec {
@@ -24,13 +24,32 @@ export interface SkeletonSpec {
   readonly vertices: readonly Vec3[];
   /** 棱（顶点下标对） */
   readonly edges: readonly (readonly [number, number])[];
-  /** 同一顶点上两条**相邻**棱之间的夹角（弧度） */
+  /**
+   * 同一顶点上两条**相邻**棱之间的最小夹角（弧度），整个骨架取全局最小值。
+   * 柏拉图立体上处处相同，一般图上它只是个概括——逐端的真值在 `edgeEndAngleRad` 里。
+   */
   readonly vertexEdgeAngleRad: number;
-  /** 每个顶点上汇聚的棱数 */
+  /**
+   * 逐棱、逐端的折片基准角：`edgeEndAngleRad[e] = [在 edges[e][0] 端, 在 edges[e][1] 端]`。
+   *
+   * 折片要贴到该端**相邻的某一条**棱上，所以取那个顶点上与本棱夹角**最小**的邻棱
+   * ——最小的那条最难塞进去，按它折出来的折片对别的邻棱只会更松。
+   * 正四面体上 12 个值全是 60°，于是模板退化回一个标量；
+   * 一般图上它们不同，模板必须逐端给角，否则折片角是错的而模板看不出来。
+   */
+  readonly edgeEndAngleRad: readonly (readonly [number, number])[];
+  /** 顶点上汇聚的最大棱数。折片互锁的配方是按 3 条写的，超过就只能给警告 */
   readonly vertexDegree: number;
-  /** 外接半径 / 棱长 */
+  /** 逐顶点的度数，供诊断定位到具体是哪个顶点 */
+  readonly vertexDegrees: readonly number[];
+  /** 外接半径 / 最长棱长 */
   readonly circumradiusPerEdge: number;
+  /** 各端折片角是否全部相同（在 `ANGLE_EPS` 内）：真时模板可以只用一个标量 */
+  readonly uniformEndAngles: boolean;
 }
+
+/** 折片角视为「相同」的容差（弧度）；0.01° 量级，远小于模板的角度容差 */
+const ANGLE_EPS = 2e-4;
 
 const PHI = (1 + Math.sqrt(5)) / 2;
 
@@ -81,6 +100,63 @@ function edgesFromVertices(vertices: readonly Vec3[], tolerance = 1e-9): [number
   return edges;
 }
 
+/**
+ * 由「顶点表 + 棱表」求全部派生量。`polyhedral-skeleton` 与 `skeleton-graph`
+ * 共用这一段——前者的顶点表由 `solidVertices` 生成，后者直接由文档给出，
+ * 于是「硬编码的四面体」与「推导出来的四面体」走的是同一条代码路径，
+ * 两者一致就成了一件可断言的事而不是一句承诺。
+ */
+function specFromGraph(
+  vertices: readonly Vec3[],
+  edges: readonly (readonly [number, number])[],
+): Omit<SkeletonSpec, 'vertices'> {
+  if (edges.length === 0) throw new Error('骨架没有棱');
+
+  // 每个顶点上的邻棱方向，按棱下标索引
+  const incident: { edge: number; dir: Vec3 }[][] = vertices.map(() => []);
+  edges.forEach(([a, b], e) => {
+    incident[a].push({ edge: e, dir: normalize(sub(vertices[b], vertices[a])) });
+    incident[b].push({ edge: e, dir: normalize(sub(vertices[a], vertices[b])) });
+  });
+
+  /** 该端与同顶点其余邻棱的最小夹角；顶点上只有这一条棱时没有可贴的邻棱 */
+  const angleAt = (vertexIndex: number, edgeIndex: number): number => {
+    const here = incident[vertexIndex].find((x) => x.edge === edgeIndex)!;
+    let best = Math.PI;
+    let found = false;
+    for (const other of incident[vertexIndex]) {
+      if (other.edge === edgeIndex) continue;
+      found = true;
+      best = Math.min(best, Math.acos(Math.max(-1, Math.min(1, dot(here.dir, other.dir)))));
+    }
+    // 悬空端：没有邻棱可贴，折片无从谈起。给 π（折片角 0），
+    // 由文档校验与制作编译器去拒绝，而不是在这里抛。
+    return found ? best : Math.PI;
+  };
+
+  const edgeEndAngleRad = edges.map<readonly [number, number]>(
+    ([a, b], e) => [angleAt(a, e), angleAt(b, e)],
+  );
+  const flat = edgeEndAngleRad.flat();
+  const vertexEdgeAngleRad = flat.reduce((m, x) => Math.min(m, x), Math.PI);
+  const uniformEndAngles = flat.every((x) => Math.abs(x - flat[0]) < ANGLE_EPS);
+  const vertexDegrees = incident.map((list) => list.length);
+  const longestEdge = edges.reduce(
+    (m, [a, b]) => Math.max(m, distance(vertices[a], vertices[b])), 0,
+  );
+  const circumradius = vertices.reduce((m, v) => Math.max(m, length(v)), 0);
+
+  return {
+    edges,
+    vertexEdgeAngleRad,
+    edgeEndAngleRad,
+    vertexDegree: vertexDegrees.reduce((m, d) => Math.max(m, d), 0),
+    vertexDegrees,
+    circumradiusPerEdge: longestEdge > 0 ? circumradius / longestEdge : 0,
+    uniformEndAngles,
+  };
+}
+
 const cache = new Map<SkeletonSolid, Omit<SkeletonSpec, 'vertices'> & { unit: Vec3[] }>();
 
 function specAtUnitEdgeLength(solid: SkeletonSolid): Omit<SkeletonSpec, 'vertices'> & { unit: Vec3[] } {
@@ -92,38 +168,26 @@ function specAtUnitEdgeLength(solid: SkeletonSolid): Omit<SkeletonSpec, 'vertice
   const rawEdgeLength = distance(raw[edges[0][0]], raw[edges[0][1]]);
   // 归一化到棱长 1，之后乘以 edgeLengthMm 即可
   const unit = raw.map<Vec3>((v) => scale(v, 1 / rawEdgeLength));
-
-  // 顶点 0 上两条相邻棱的最小夹角：折片要贴到相邻那条棱上，读的就是它
-  const atVertex0 = edges.filter(([i, j]) => i === 0 || j === 0)
-    .map(([i, j]) => normalize(sub(unit[i === 0 ? j : i], unit[0])));
-  let vertexEdgeAngleRad = Math.PI;
-  for (let i = 0; i < atVertex0.length; i++) {
-    for (let j = i + 1; j < atVertex0.length; j++) {
-      vertexEdgeAngleRad = Math.min(
-        vertexEdgeAngleRad,
-        Math.acos(Math.max(-1, Math.min(1, dot(atVertex0[i], atVertex0[j])))),
-      );
-    }
-  }
-  const spec = {
-    edges,
-    vertexEdgeAngleRad,
-    vertexDegree: atVertex0.length,
-    circumradiusPerEdge: length(unit[0]),
-    unit,
-  };
+  const spec = { ...specFromGraph(unit, edges), unit };
   cache.set(solid, spec);
   return spec;
 }
 
-export function skeletonSpec(path: PolyhedralSkeletonPath): SkeletonSpec {
+export function skeletonSpec(path: SkeletonPath): SkeletonSpec {
+  if (path.kind === 'skeleton-graph') {
+    const vertices = path.verticesMm.map<Vec3>((v) => [v[0], v[1], v[2]]);
+    return { vertices, ...specFromGraph(vertices, path.edges) };
+  }
   const spec = specAtUnitEdgeLength(path.solid);
   return {
     vertices: spec.unit.map<Vec3>((v) => scale(v, path.edgeLengthMm)),
     edges: spec.edges,
     vertexEdgeAngleRad: spec.vertexEdgeAngleRad,
+    edgeEndAngleRad: spec.edgeEndAngleRad,
     vertexDegree: spec.vertexDegree,
+    vertexDegrees: spec.vertexDegrees,
     circumradiusPerEdge: spec.circumradiusPerEdge,
+    uniformEndAngles: spec.uniformEndAngles,
   };
 }
 

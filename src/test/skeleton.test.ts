@@ -11,6 +11,7 @@ import { describe, expect, it } from 'vitest';
 import { createFitDocument, validateDocument } from '../domain/document.ts';
 import { SKELETON_SOLIDS } from '../domain/types.ts';
 import { buildModel } from '../kernel/build.ts';
+import { nominalEdgeLengthMm } from '../kernel/stripFrame.ts';
 import { buildFabricationPlan } from '../fabrication/plan.ts';
 import {
   skeletonEdgeCount, skeletonEdgePerCircumradius, skeletonSpec,
@@ -29,7 +30,7 @@ function docFor(solid: SkeletonSolid, widthMm = 8): PaperBallDocument {
     units: [{
       ...unit,
       path: {
-        ...unit.path,
+        kind: 'polyhedral-skeleton',
         solid,
         edgeLengthMm: Math.round(R * skeletonEdgePerCircumradius(solid) * 2) / 2,
       },
@@ -103,7 +104,7 @@ describe('只有四面体是交织结构', () => {
     const model = buildModel(docFor('tetrahedron'));
     expect(model.diagnostics.some((d) => d.code === 'collision/centerlines-intersect')).toBe(false);
     const gap = Math.min(...model.crossings.map((c) => c.distanceMm));
-    const edge = (docFor('tetrahedron').units[0] as SkeletalModuleUnit).path.edgeLengthMm;
+    const edge = nominalEdgeLengthMm((docFor('tetrahedron').units[0] as SkeletalModuleUnit).path);
     expect(edge / gap).toBeCloseTo(13.54, 1);
   });
 

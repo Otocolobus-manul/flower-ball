@@ -22,7 +22,8 @@ function summarize(doc: PaperBallDocument): string {
   const path = doc.units[0].path;
   const shape = path.kind === 'regular-polygon' ? `p${path.sides}`
     : path.kind === 'polygon' ? `poly${path.verticesMm.length}/rot${frameRotationalOrder(path)}`
-      : path.solid;
+      : path.kind === 'polyhedral-skeleton' ? path.solid
+        : `graph${path.verticesMm.length}v${path.edges.length}e`;
   lines.push(`unit=${shape} L=${nominalEdgeLengthMm(path).toFixed(1)}mm w=${doc.units[0].strip.widthMm}mm`);
   lines.push(`instances=${model.metrics.instanceCount} crossings=${model.metrics.crossingCount} triangles=${model.metrics.triangleCount}`);
   if (model.compound.links.length > 0) {

@@ -3,7 +3,7 @@
  * 输入 PaperBallDocument，输出全部派生数据；不持有任何 Three.js 对象。
  * 迁移到 Worker 时只需换掉调用侧，不改这里的输入输出。
  */
-import type { PaperBallDocument, UnitProgram, ValidationLevel } from '../domain/types.ts';
+import { isSkeletonPath, type PaperBallDocument, type UnitProgram, type ValidationLevel } from '../domain/types.ts';
 import { buildCarrier, type Carrier } from './carriers.ts';
 import {
   ANCHOR_AXIS_ORDER, anchorsFor, compatibleSides, isOrbitFolded, type AnchorFrame,
@@ -226,7 +226,7 @@ export function buildModel(doc: PaperBallDocument): DerivedModel {
     const anchorCount = anchorsFor(carrier.mesh, placement.anchorDomain).length;
     for (const layer of placement.layers) {
       const unit = unitById.get(layer.unitId);
-      if (!unit || unit.path.kind === 'polyhedral-skeleton') continue;
+      if (!unit || isSkeletonPath(unit.path)) continue;
       // 相容律读的是**单元自身的旋转对称阶**，不是顶点数：
       // 菱形有 4 个顶点但只有 2 阶对称（06-form-space.md §3）。
       const order = frameRotationalOrder(unit.path);

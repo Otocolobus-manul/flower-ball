@@ -62,8 +62,12 @@ export interface StripLayoutInput {
   readonly closed?: boolean;
   readonly endTab?: {
     readonly lengthMm: number;
-    /** 折片折线与纸带轴的夹角（弧度） */
-    readonly creaseAngleRad: number;
+    /**
+     * 两端折片折线与纸带轴的夹角（弧度），顺序与 `segmentLengthsMm` 同向。
+     * 一般骨架上同一条棱的两端可以落在夹角不同的顶点上，所以必须逐端给；
+     * 正多面体上两个值相同，展开结果与只有一个标量时逐字一致。
+     */
+    readonly creaseAngleRad: readonly [number, number];
   };
 }
 
@@ -173,7 +177,7 @@ function buildOpenStripLayout(input: StripLayoutInput): StripLayout {
 
   const creases: StripCrease[] = [];
   let pos = endTab.lengthMm;
-  creases.push({ atMm: pos, angleRad: endTab.creaseAngleRad, mountain: true, cornerIndex: -1 });
+  creases.push({ atMm: pos, angleRad: endTab.creaseAngleRad[0], mountain: true, cornerIndex: -1 });
   for (let k = 0; k < turns.length; k++) {
     pos += seg[k] + foldAllowanceMm;
     creases.push({
@@ -184,7 +188,7 @@ function buildOpenStripLayout(input: StripLayoutInput): StripLayout {
     });
   }
   pos += seg[seg.length - 1];
-  creases.push({ atMm: pos, angleRad: endTab.creaseAngleRad, mountain: true, cornerIndex: -1 });
+  creases.push({ atMm: pos, angleRad: endTab.creaseAngleRad[1], mountain: true, cornerIndex: -1 });
   const totalLengthMm = pos + endTab.lengthMm;
 
   // 折片折线与相邻折线不能在纸带内相交
@@ -200,7 +204,8 @@ function buildOpenStripLayout(input: StripLayoutInput): StripLayout {
       break;
     }
   }
-  const minTab = span(endTab.creaseAngleRad);
+  // 两端各自的折线占用不同，取占用大的那端做判据
+  const minTab = Math.max(span(endTab.creaseAngleRad[0]), span(endTab.creaseAngleRad[1]));
   if (endTab.lengthMm < minTab) {
     errors.push(
       `端头折片 ${endTab.lengthMm} mm 短于折线自身占用的 ${minTab.toFixed(1)} mm，折片折不出来。`,

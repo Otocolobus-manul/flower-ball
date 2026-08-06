@@ -5,6 +5,7 @@
 import {
   SCHEMA_VERSION,
   SKELETON_SOLIDS,
+  isSkeletonPath,
   type PaperBallDocument,
   type SkeletalModuleUnit,
   type StripFrameUnit,
@@ -526,11 +527,49 @@ export function validateDocument(value: unknown): PaperBallDocument {
     require(!unitIds.has(unit.id), `单元 ID 重复: ${unit.id}`);
     unitIds.add(unit.id);
     if (unit.family === 'skeletal-module') {
-      require(unit.path.kind === 'polyhedral-skeleton', 'skeletal-module 需要 polyhedral-skeleton 路径');
-      require(
-        (SKELETON_SOLIDS as readonly string[]).includes(unit.path.solid),
-        `未支持的骨架: ${unit.path.solid}`,
-      );
+      require(isSkeletonPath(unit.path), 'skeletal-module 需要骨架路径');
+      if (unit.path.kind === 'polyhedral-skeleton') {
+        require(
+          (SKELETON_SOLIDS as readonly string[]).includes(unit.path.solid),
+          `未支持的骨架: ${unit.path.solid}`,
+        );
+        require(unit.path.edgeLengthMm > 0, '棱长需为正');
+      } else if (unit.path.kind === 'skeleton-graph') {
+        const vs = unit.path.verticesMm;
+        const es = unit.path.edges;
+        require(Array.isArray(vs) && vs.length >= 2, '一般骨架至少需要 2 个顶点');
+        require(
+          vs.every((v) => Array.isArray(v) && v.length === 3 && v.every(Number.isFinite)),
+          '一般骨架的顶点必须是三个有限数',
+        );
+        require(Array.isArray(es) && es.length >= 1, '一般骨架至少需要 1 条棱');
+        require(
+          es.every(([a, b]) => Number.isInteger(a) && Number.isInteger(b)
+            && a >= 0 && b >= 0 && a < vs.length && b < vs.length && a !== b),
+          '一般骨架的棱必须是两个互不相同的合法顶点下标',
+        );
+        // 重复的棱会让同一根杆生成两条纸带——正是融合要消掉的那件事，
+        // 不能在写回之后又重新引入
+        const seen = new Set<string>();
+        require(
+          es.every(([a, b]) => {
+            const key = a < b ? `${a}|${b}` : `${b}|${a}`;
+            if (seen.has(key)) return false;
+            seen.add(key);
+            return true;
+          }),
+          '一般骨架存在重复的棱',
+        );
+        // 孤立顶点上没有棱可贴，折片无从谈起
+        const used = new Set(es.flatMap(([a, b]) => [a, b]));
+        require(used.size === vs.length, '一般骨架存在没有落在任何棱上的孤立顶点');
+        require(
+          es.every(([a, b]) => Math.hypot(
+            vs[a][0] - vs[b][0], vs[a][1] - vs[b][1], vs[a][2] - vs[b][2],
+          ) > 1e-6),
+          '一般骨架存在长度为零的棱',
+        );
+      }
       require(unit.joint?.kind === 'vertex-tab-lock', `单元 ${unit.id} 的节点类型未实现`);
       require(unit.joint.tabLengthMm > 0, '端头折片长度需为正');
     } else if (unit.path.kind === 'regular-polygon') {
@@ -552,7 +591,9 @@ export function validateDocument(value: unknown): PaperBallDocument {
         '一般多边形存在重合的相邻顶点',
       );
     }
-    if (unit.path.kind !== 'polygon') require(unit.path.edgeLengthMm > 0, '边长需为正');
+    // 正多边形的边长；骨架的尺寸已在上面按各自的写法查过
+    // （polyhedral-skeleton 查 edgeLengthMm，skeleton-graph 查逐棱长度）
+    if (unit.path.kind === 'regular-polygon') require(unit.path.edgeLengthMm > 0, '边长需为正');
     require(unit.strip.widthMm > 0, '纸带宽度需为正');
     require(
       typeof unit.strip.vFold?.angleDeg === 'number'
@@ -635,6 +676,12 @@ const MIGRATIONS: Record<string, (doc: Record<string, unknown>) => Record<string
       colorOffset: 0,
     })),
   }),
+  // 0.5.0 → 0.6.0：`skeletal-module` 的路径从「只有 4 个硬编码柏拉图立体」
+  // 扩成可辨识联合，多出一支 `skeleton-graph`（显式顶点表 + 棱表，06-form-space.md §13）。
+  // 纯加法：老文档里的 `polyhedral-skeleton` 一个字段都不用动，
+  // 迁移只是把版本号推上去。写成显式的一步而不是让版本号自己跳，
+  // 是因为「迁移表里有没有这一格」正是 migrateDocument 判断能不能迁的依据。
+  '0.5.0': (doc) => ({ ...doc, schemaVersion: '0.6.0' }),
 };
 
 export function migrateDocument(raw: unknown): PaperBallDocument {

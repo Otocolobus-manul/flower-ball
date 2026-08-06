@@ -38,8 +38,13 @@
  * 两边各有约 4 倍余量。`maxResidualMm` 一并报出来，调用方可以自己区分
  * 「精确融合」与「差一点」——后者是**可修复**的：把坐标吸附到融合点上即可。
  */
-import type { UnitInstance } from './placement.ts';
-import { distance, type Vec3 } from './math.ts';
+import { buildPlacements, type UnitInstance } from './placement.ts';
+import { buildCarrier } from './carriers.ts';
+import { symmetryGroupFor } from './symmetry.ts';
+import { distance, mat3Apply, type Mat3, type Vec3 } from './math.ts';
+import type {
+  PaperBallDocument, Point3Mm, SkeletalModuleUnit, SkeletonGraphPath,
+} from '../domain/types.ts';
 
 /** 默认融合容差 = 最短段长 × 该比例 */
 export const DEFAULT_FUSION_TOLERANCE_RATIO = 0.002;
@@ -331,4 +336,258 @@ export function componentEdgeLengths(component: FusedComponent): number[] {
   return component.segments
     .map(([a, b]) => distance(component.vertices[a], component.vertices[b]))
     .sort((x, y) => x - y);
+}
+
+// ---------------------------------------------------------------------------
+// 写回：把融合结果变成一份**不再画重**的文档（06-form-space.md §13.7 第 1 条）
+// ---------------------------------------------------------------------------
+
+/**
+ * 融合只检测出「这些实例其实是一个刚体」，文档本身还是老样子：
+ * 每根共用杆各生成一条纸带，BOM 与模板因此翻倍，`collision/non-design` 照报。
+ * 要闭环就得把分量写回成一个**多回路单元**，共用杆只画一次。
+ *
+ * ### 为什么要自证而不是假设
+ *
+ * 写回依赖一个几何事实：**若干分量在对称群下构成一条轨道**，于是取其中一个当单元、
+ * 用 `carrier` 锚点让群把它复制回去就够了。这个事实对 FIT 成立，但不是所有融合结果
+ * 都成立——分量形状不同、或者它们分属几条轨道时，「取第一个复制一圈」会得到一个
+ * **不一样的形状**，而且看上去很像对的。
+ *
+ * 所以这里不假设，而是**建完再验**：把写回后的文档跑一遍布置，
+ * 逐段比对它与原文档的杆件集合。对不上就返回错误，不返回一份可疑的文档。
+ */
+export interface FusionRewrite {
+  readonly doc: PaperBallDocument;
+  /** 写回后的刚性分量数（= 群轨道的大小） */
+  readonly componentCount: number;
+  /** 写回后的纸带条数 */
+  readonly stripCount: number;
+  /** 消掉的重复纸带条数 */
+  readonly droppedStripCount: number;
+  /** 验证时杆件端点的最大偏差（mm） */
+  readonly maxDeviationMm: number;
+  /** 分量的稳定子阶：轨道大小 = 群阶 / 它。四面体在十二面体群下是 12 → 5 份 */
+  readonly stabilizerOrder: number;
+  /** 对称化把顶点挪动的最大距离（mm）：检测结果与精确对称结构之间的差 */
+  readonly symmetrizeShiftMm: number;
+}
+
+export interface FusionRewriteFailure {
+  readonly error: string;
+}
+
+/** 端头折片长度：约 1.5 倍纸带宽，与 `joints.ts` 的下限（1.2 倍）留出余量 */
+const TAB_LENGTH_RATIO = 1.5;
+
+export function rewriteFusedDocument(
+  doc: PaperBallDocument,
+  instances: readonly UnitInstance[],
+  options: FusionOptions = {},
+): FusionRewrite | FusionRewriteFailure {
+  const report = fuseInstances(instances, options);
+  if (!report.anyFusion) {
+    return { error: '没有检测到整段重合，这份文档不需要写回' };
+  }
+  const fused = report.components.filter((c) => c.fusedByCoincidence);
+  if (fused.length === 0) return { error: '所有分量都是单元自带的多回路，没有可合并的共用杆' };
+
+  // 融合必须落在同一族里：跨族的共用杆意味着两族其实是一族，
+  // 那是「这份文档的族划分错了」，不是写回能解决的问题
+  const placementIds = new Set<string>();
+  const byIndex = new Map<number, UnitInstance>(instances.map((i) => [i.index, i]));
+  for (const comp of fused) {
+    for (const idx of comp.memberIndices) placementIds.add(byIndex.get(idx)!.placementId);
+  }
+  if (placementIds.size !== 1) {
+    return { error: `共用杆跨了 ${placementIds.size} 个族：这说明族划分本身有问题，写回解决不了` };
+  }
+  const placementId = [...placementIds][0];
+  const placement = doc.placements.find((p) => p.id === placementId);
+  if (!placement) return { error: `找不到族 ${placementId}` };
+
+  // 所有分量必须是同一个形状，否则一个单元代表不了它们
+  const shapeOf = (c: FusedComponent): string => [
+    c.vertices.length,
+    c.segments.length,
+    componentDegrees(c).sort((a, b) => a - b).join(','),
+    componentEdgeLengths(c).map((x) => x.toFixed(2)).join(','),
+  ].join('|');
+  const shapes = new Set(report.components.map(shapeOf));
+  if (shapes.size !== 1) {
+    return { error: `${shapes.size} 种不同形状的分量共存，没有单一单元能代表它们` };
+  }
+
+  const sourceUnit = doc.units.find((u) => u.id === placement.layers[0]?.unitId) ?? doc.units[0];
+  if (!sourceUnit) return { error: '文档里没有单元' };
+
+  const carrier = buildCarrier(doc.carrier.family, doc.carrier.circumradiusMm);
+  const model = report.components[0];
+
+  // ---- 对称化：必须，不是修饰 ----
+  //
+  // 融合出来的顶点是**聚类近似**：取的是第一次登记的那条段的端点，
+  // 与理想位置差着容差量级（实测几十微米）。而 `buildPlacements` 的轨道去重
+  // 用的是 1e-3 mm 的点集签名，于是稳定子里那 12 个本该把分量映回自身的群元素
+  // 各给出一份**略微不同**的点集，一份都并不掉——轨道从 5 份炸成 60 份。
+  //
+  // 所以先把分量吸附到对称上：找出稳定子 H（把分量映回自身的那些群元素），
+  // 再在 H 上求平均。平均之后分量精确 H-不变，轨道自然折叠成 |G|/|H| 份。
+  // 顺带这一步还**证明**了稳定子存在——H 平凡时轨道本来就该是满的，
+  // 下面的实例数检查会如实拒绝。
+  const symmetrized = symmetrizeComponent(
+    model.vertices, symmetryGroupFor(carrier, placement.symmetry).elements, report.toleranceMm * 4,
+  );
+  const path: SkeletonGraphPath = {
+    kind: 'skeleton-graph',
+    verticesMm: symmetrized.vertices.map<Point3Mm>((v) => [v[0], v[1], v[2]]),
+    edges: model.segments.map<readonly [number, number]>(([a, b]) => [a, b]),
+  };
+  const unit: SkeletalModuleUnit = {
+    id: 'unit_fused',
+    family: 'skeletal-module',
+    label: `融合骨架（${model.vertices.length} 顶点 / ${model.segments.length} 棱）`,
+    path,
+    strip: sourceUnit.strip,
+    joint: {
+      kind: 'vertex-tab-lock',
+      tabLengthMm: Math.round(sourceUnit.strip.widthMm * TAB_LENGTH_RATIO * 2) / 2,
+    },
+    ports: [],
+  };
+
+  const rewritten: PaperBallDocument = {
+    ...doc,
+    units: [unit],
+    placements: [{
+      id: 'placement_fused',
+      label: '融合骨架',
+      anchorDomain: 'carrier',
+      symmetry: placement.symmetry,
+      anchorFilter: [],
+      colorOffset: 0,
+      layers: [{
+        id: 'layer_0',
+        unitId: unit.id,
+        scale: 1,
+        // carrier 锚点下这两项必须为 0（单元已经按母体坐标系画好）
+        radialOffsetMm: 0,
+        phaseDeg: 0,
+        handedness: 'right',
+        colorIndex: 0,
+        // 经典配色：每份拷贝一色，于是「5 个四面体各一色」是默认结果
+        colorPerGroup: true,
+      }],
+    }],
+    weave: {
+      ...doc.weave,
+      // 融合出来的复合体上下关系由几何本身给定，没有自由度：
+      // 强行交替无解（见 build.ts 的 structure/components-fused 提示）
+      mode: 'none',
+    },
+  };
+
+  // ---- 自证：写回后的杆件集合必须与原来的一致 ----
+  let rebuilt: readonly UnitInstance[];
+  try {
+    rebuilt = buildPlacements(rewritten, carrier).instances;
+  } catch (e) {
+    return { error: `写回后的文档建不出几何：${e instanceof Error ? e.message : String(e)}` };
+  }
+
+  const expectedStrips = report.components.length * model.segments.length;
+  if (rebuilt.length !== expectedStrips) {
+    return {
+      error: `写回后应有 ${expectedStrips} 条纸带（${report.components.length} 份 × `
+        + `${model.segments.length} 棱），实际生成 ${rebuilt.length} 条`
+        + `（稳定子阶 ${symmetrized.stabilizerOrder}）：`
+        + '这些分量在对称群下不构成一条轨道，取一份复制一圈会得到另一个形状',
+    };
+  }
+
+  // 逐段比对：原文档去重后的杆件 vs 写回后的纸带
+  const original = report.components.flatMap(
+    (c) => c.segments.map(([a, b]) => midpointOf(c.vertices[a], c.vertices[b])),
+  );
+  const produced = rebuilt.map((i) => midpointOf(i.points[0], i.points[i.points.length - 1]));
+  const tolerance = Math.max(report.toleranceMm, 1e-6) * 4;
+  let maxDeviationMm = 0;
+  for (const m of original) {
+    const nearest = produced.reduce((best, q) => Math.min(best, distance(m, q)), Infinity);
+    maxDeviationMm = Math.max(maxDeviationMm, nearest);
+  }
+  if (maxDeviationMm > tolerance) {
+    return {
+      error: `写回后的杆件与原来的对不上（最大偏差 ${maxDeviationMm.toFixed(3)} mm，`
+        + `容差 ${tolerance.toFixed(3)} mm）：分量不构成一条干净的轨道`,
+    };
+  }
+
+  return {
+    doc: rewritten,
+    componentCount: report.components.length,
+    stripCount: rebuilt.length,
+    droppedStripCount: instances.length - rebuilt.length,
+    maxDeviationMm,
+    stabilizerOrder: symmetrized.stabilizerOrder,
+    symmetrizeShiftMm: symmetrized.maxShiftMm,
+  };
+}
+
+/**
+ * 把分量吸附到对称群上。返回 H-不变的顶点、稳定子的阶，以及顶点被挪动了多远。
+ *
+ * 稳定子 H = 把顶点集映回自身（在容差内、且是双射）的那些群元素。
+ * 对称化就是在 H 上求平均：`h · v_i ≈ v_{σ(i)}` 意味着 `v_i ≈ h⁻¹ · v_{σ(i)}`，
+ * 于是 `v_i' = (1/|H|) Σ_h h⁻¹ · v_{σ_h(i)}`。群是正交的，`h⁻¹ = hᵀ`。
+ *
+ * `maxShiftMm` 要报出来：它是「检测到的分量」与「精确对称的分量」之间的距离。
+ * 大到与杆间距同量级就说明这根本不是一个对称结构，不该硬吸。
+ */
+function symmetrizeComponent(
+  vertices: readonly Vec3[],
+  group: readonly Mat3[],
+  toleranceMm: number,
+): { vertices: Vec3[]; stabilizerOrder: number; maxShiftMm: number } {
+  const matched: { transpose: Mat3; sigma: number[] }[] = [];
+  for (const g of group) {
+    const sigma: number[] = [];
+    let ok = true;
+    for (let i = 0; i < vertices.length && ok; i++) {
+      const moved = mat3Apply(g, vertices[i]);
+      let best = -1;
+      let bestDistance = Infinity;
+      for (let j = 0; j < vertices.length; j++) {
+        const d = distance(moved, vertices[j]);
+        if (d < bestDistance) { bestDistance = d; best = j; }
+      }
+      if (bestDistance > toleranceMm || sigma.includes(best)) ok = false;
+      else sigma.push(best);
+    }
+    // 正交矩阵的逆就是转置（群元素是纯旋转，det = +1）
+    if (ok) matched.push({ transpose: [g[0], g[3], g[6], g[1], g[4], g[7], g[2], g[5], g[8]], sigma });
+  }
+  if (matched.length === 0) return { vertices: [...vertices], stabilizerOrder: 0, maxShiftMm: 0 };
+
+  const out = vertices.map<Vec3>((_, i) => {
+    let acc: Vec3 = [0, 0, 0];
+    for (const { transpose, sigma } of matched) {
+      const back = mat3Apply(transpose, vertices[sigma[i]]);
+      acc = [acc[0] + back[0], acc[1] + back[1], acc[2] + back[2]];
+    }
+    return [acc[0] / matched.length, acc[1] / matched.length, acc[2] / matched.length];
+  });
+  const maxShiftMm = out.reduce((m, v, i) => Math.max(m, distance(v, vertices[i])), 0);
+  return { vertices: out, stabilizerOrder: matched.length, maxShiftMm };
+}
+
+const midpointOf = (a: Vec3, b: Vec3): Vec3 => [
+  (a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2,
+];
+
+/** 写回是否成功，供调用方窄化类型 */
+export function isRewriteFailure(
+  r: FusionRewrite | FusionRewriteFailure,
+): r is FusionRewriteFailure {
+  return 'error' in r;
 }

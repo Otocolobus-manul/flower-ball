@@ -8,7 +8,7 @@
  * 每个回路都带自己的**纸面法向**：V 折的折向以它为基准。
  * 平面框的法向是回路平面法向（局部 +Z），骨架棱的法向是棱中点的径向。
  */
-import type { FramePath, PointMm, PolygonPath, UnitProgram } from '../domain/types.ts';
+import { isSkeletonPath, type FramePath, type PointMm, type PolygonPath, type UnitProgram } from '../domain/types.ts';
 import { edgePlaneNormal, skeletonSpec } from './skeleton.ts';
 import { distance, type Vec3 } from './math.ts';
 
@@ -127,6 +127,14 @@ export function frameRotationalOrder(path: FramePath): number {
 export function nominalEdgeLengthMm(path: UnitProgram['path']): number {
   if (path.kind === 'polyhedral-skeleton' || path.kind === 'regular-polygon') {
     return path.edgeLengthMm;
+  }
+  // 一般骨架各棱可以不等长，没有单独的 edgeLengthMm：取最长的一条，
+  // 与一般多边形同一个理由——校准要量的是纸上最长的那段可测特征
+  if (path.kind === 'skeleton-graph') {
+    return path.edges.reduce((m, [a, b]) => {
+      const [p0, p1] = [path.verticesMm[a], path.verticesMm[b]];
+      return Math.max(m, Math.hypot(p0[0] - p1[0], p0[1] - p1[1], p0[2] - p1[2]));
+    }, 0);
   }
   return frameEdgeLengths(path).reduce((a, b) => Math.max(a, b), 0);
 }
@@ -352,14 +360,12 @@ function segmentsProperlyCross(a0: Vec3, a1: Vec3, b0: Vec3, b1: Vec3): boolean 
 }
 
 export function buildUnitGeometry(unit: UnitProgram): UnitGeometry {
-  return unit.path.kind === 'polyhedral-skeleton'
-    ? buildSkeletonGeometry(unit)
-    : buildFrameGeometry(unit);
+  return isSkeletonPath(unit.path) ? buildSkeletonGeometry(unit) : buildFrameGeometry(unit);
 }
 
 function buildFrameGeometry(unit: UnitProgram): UnitGeometry {
   const path = unit.path;
-  if (path.kind === 'polyhedral-skeleton') throw new Error('路径类型不匹配');
+  if (isSkeletonPath(path)) throw new Error('路径类型不匹配');
   if (path.kind === 'regular-polygon' && path.sides < 3) throw new Error('正多边形边数需 ≥ 3');
   const points = framePoints(path);
   if (points.length < 3) throw new Error('平面框至少需要 3 个顶点');
@@ -378,20 +384,23 @@ function buildFrameGeometry(unit: UnitProgram): UnitGeometry {
 }
 
 function buildSkeletonGeometry(unit: UnitProgram): UnitGeometry {
-  if (unit.path.kind !== 'polyhedral-skeleton') throw new Error('路径类型不匹配');
+  if (!isSkeletonPath(unit.path)) throw new Error('路径类型不匹配');
   const spec = skeletonSpec(unit.path);
   const loops: UnitLoop[] = spec.edges.map(([i, j]) => {
     const a = spec.vertices[i];
     const b = spec.vertices[j];
     return { points: [a, b], closed: false, planeNormal: edgePlaneNormal(a, b) };
   });
-  const edgeLengthMm = distance(spec.vertices[spec.edges[0][0]], spec.vertices[spec.edges[0][1]]);
+  // 一般骨架各棱可以不等长：标称边长取最长的一条（与 nominalEdgeLengthMm 一致），
+  // 周长按逐棱求和而不是「边长 × 棱数」，否则不等长的图上周长是错的
+  const lengths = spec.edges.map(([a, b]) => distance(spec.vertices[a], spec.vertices[b]));
+  const edgeLengthMm = lengths.reduce((m, x) => Math.max(m, x), 0);
   return {
     unitId: unit.id,
     loops,
     edgeLengthMm,
-    perimeterMm: edgeLengthMm * spec.edges.length,
-    circumradiusMm: edgeLengthMm * spec.circumradiusPerEdge,
+    perimeterMm: lengths.reduce((a, b) => a + b, 0),
+    circumradiusMm: spec.vertices.reduce((m, v) => Math.max(m, Math.hypot(v[0], v[1], v[2])), 0),
     turnAngleRad: 0,
     cornerCount: 0,
   };
