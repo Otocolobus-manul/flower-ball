@@ -15,7 +15,12 @@ import type { FormSearchOptions, FormSearchResult } from '../generator/formSearc
 import { saveProject } from '../storage/projects.ts';
 
 export type WorkspaceTab = 'design' | 'generate' | 'fabricate' | 'projects';
-export type ViewMode = 'paper' | 'skeleton' | 'diagnostic';
+/**
+ * `component`：按**刚性分量**着色（06-form-space.md §13）。
+ * 常规配色跟着 `colorIndex` 走，也就是「层 / 拷贝」；融合点上 20 个三角形同属一层，
+ * 于是它们全是一个颜色，而结构上它们其实是 5 个四面体——不换一种着色就看不出来。
+ */
+export type ViewMode = 'paper' | 'skeleton' | 'diagnostic' | 'component';
 
 export interface AppState {
   readonly doc: PaperBallDocument;

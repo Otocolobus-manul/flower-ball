@@ -144,18 +144,35 @@ export interface LinkingSpectrum {
  * 不是因为它解锁了什么。真正挡住堆叠的是另一条判据把平行段误判成贴角。
  *
  * 不传 `bundleKeys` 时每条回路自成一捆，结果与旧实现逐字相同。
+ *
+ * ### 捆与分量是两层，不能合并
+ *
+ * `componentKeys` 标的是**同一个刚体**（06-form-space.md §13 的融合分量）。
+ * 一个四面体骨架的三条基本回路两两共用棱，中心线在顶点上相接——
+ * lk 在相接的曲线上**按定义**就没有值，这不是构型退化。所以同分量的回路对
+ * 直接跳过，不参与直方图、也不触发 `degenerate`。
+ *
+ * 捆（`bundleKeys`）比分量松：一摞同心层是三个**互不接触**的独立刚体，
+ * 它们之间的 lk 算得出来、恒为 0，只是这个 0 不构成「没锁进复合体」的证据。
+ * 所以捆只放宽 `allLinked` 的统计，不跳过计算——直方图里那些 0 是真实的观测。
+ *
+ * 把两者合并（同捆就跳过）会悄悄改掉堆叠文档的 lk 谱，
+ * 而那个谱是 `structureSignature` 的一部分。
  */
 export function linkingSpectrum(
   loops: readonly (readonly Vec3[])[],
   directions: readonly Vec3[] = DEFAULT_PROJECTION_DIRECTIONS,
   bundleKeys?: readonly string[],
+  componentKeys?: readonly string[],
 ): LinkingSpectrum {
   const counts = new Map<number, number>();
   const linkedCount = new Array<number>(loops.length).fill(0);
-  // 缺省：每条回路自成一捆，于是「捆外」就是「别的分量」
+  // 缺省：每条回路自成一捆/一个分量，于是「捆外」就是「别的分量」
   const bundleOf = (i: number): string => bundleKeys?.[i] ?? `#${i}`;
+  const componentOf = (i: number): string => componentKeys?.[i] ?? `#${i}`;
   for (let i = 0; i < loops.length; i++) {
     for (let j = i + 1; j < loops.length; j++) {
+      if (componentOf(i) === componentOf(j)) continue;
       const { value, degenerate } = linkingNumber(loops[i], loops[j], directions);
       if (degenerate || value === null) {
         return { histogram: [], linkedCount, degenerate: true, allLinked: false };

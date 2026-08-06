@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 
 interface NumberFieldProps {
   readonly label: string;
@@ -8,6 +8,7 @@ interface NumberFieldProps {
   readonly step: number;
   readonly unit?: string;
   readonly hint?: string;
+  readonly disabled?: boolean;
   readonly onChange: (value: number) => void;
 }
 
@@ -22,10 +23,25 @@ function display(value: number, step: number): string {
   return value.toFixed(digits).replace(/\.0+$/, '');
 }
 
+/**
+ * 输入框用 `type="text"` 而不是 `type="number"`。
+ *
+ * `type="number"` 上**打不进负号**：Chrome 在缓冲区还是 `-`（一个不完整的数）时
+ * 把 `e.target.value` 报成空串，于是 `Number("") === 0` 是个有限数、被当成一次真实输入
+ * 提交下去，受控组件立刻用 0 重渲染，把浏览器缓冲区里那个 `-` 抹掉——
+ * 光标永远停在 0 上。清空输入框会掉进同一个坑（也读成 0）。
+ * 「径向偏移」要调到负数（`−锚点半径` 才是单元平面过球心）才暴露出这件事。
+ *
+ * 用 `text` + 一份**草稿字符串**：编辑期间显示用户实际敲的内容，
+ * 只有解析成有限数时才向上提交，失焦后回到规范显示。
+ * 于是 `-`、`-0.`、空串这些中间态都能存在，而它们一个都不会被当成一次输入。
+ * 代价是没有原生上下箭头——旁边就是滑块，够用。
+ */
 export function NumberField(props: NumberFieldProps): JSX.Element {
-  const { label, value, min, max, step, unit, hint, onChange } = props;
+  const { label, value, min, max, step, unit, hint, disabled, onChange } = props;
+  const [draft, setDraft] = useState<string | null>(null);
   return (
-    <label className="field">
+    <label className={disabled ? 'field disabled' : 'field'}>
       <span className="field-label">
         {label}
         <em>{display(value, step)}{unit ? ` ${unit}` : ''}</em>
@@ -36,19 +52,23 @@ export function NumberField(props: NumberFieldProps): JSX.Element {
         max={max}
         step={step}
         value={value}
+        disabled={disabled}
         onChange={(e) => onChange(Number(e.target.value))}
       />
       <input
         className="field-number"
-        type="number"
-        min={min}
-        max={max}
-        step={step}
-        value={value}
+        type="text"
+        inputMode="decimal"
+        value={draft ?? String(value)}
+        disabled={disabled}
         onChange={(e) => {
-          const next = Number(e.target.value);
+          const raw = e.target.value;
+          setDraft(raw);
+          if (raw.trim() === '') return;
+          const next = Number(raw);
           if (Number.isFinite(next)) onChange(next);
         }}
+        onBlur={() => setDraft(null)}
       />
       {hint && <small>{hint}</small>}
     </label>

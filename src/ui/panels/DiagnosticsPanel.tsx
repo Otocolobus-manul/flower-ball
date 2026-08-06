@@ -48,6 +48,12 @@ export function DiagnosticsPanel(): JSX.Element {
 
       <div className="metric-grid">
         <Metric label="实例" value={String(model.metrics.instanceCount)} />
+        <Metric
+          label="刚性分量"
+          value={model.fusion.anyFusion
+            ? `${model.fusion.components.length}（融合 ${model.fusion.mergedSegmentCount} 段）`
+            : String(model.fusion.components.length)}
+        />
         <Metric label="交叉" value={String(model.metrics.crossingCount)} />
         <Metric label="三角形" value={String(model.metrics.triangleCount)} />
         <Metric label="纸带总长" value={`${fmt(model.metrics.totalStripLengthMm / 10)} cm`} />

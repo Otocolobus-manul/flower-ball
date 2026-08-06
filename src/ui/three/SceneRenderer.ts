@@ -110,8 +110,18 @@ export class SceneRenderer {
 
     if (options.showCarrier) this.content.add(carrierWireframe(model));
 
+    // 「分量」视图按刚体着色：融合点上 20 个同层同色的三角形会分成 5 个颜色，
+    // 也就是 5 个四面体。不融合时它逐字等于按实例着色。
+    const colorOf = (instanceIndex: number): string => {
+      if (options.viewMode !== 'component') {
+        return palette[model.instances[instanceIndex].colorIndex % palette.length];
+      }
+      const comp = model.fusion.componentOfInstance.get(model.instances[instanceIndex].index) ?? 0;
+      return COMPONENT_COLORS[comp % COMPONENT_COLORS.length];
+    };
+
     if (options.viewMode === 'skeleton') {
-      this.content.add(centerlineLines(model, palette, options.selectedInstanceId));
+      this.content.add(centerlineLines(model, colorOf, options.selectedInstanceId));
       this.content.add(anchorPoints(model));
     } else {
       const diagnostic = options.viewMode === 'diagnostic';
@@ -123,7 +133,7 @@ export class SceneRenderer {
         geometry.setIndex(new THREE.BufferAttribute(mesh.indices, 1));
         const selected = instance.id === options.selectedInstanceId;
         const material = new THREE.MeshStandardMaterial({
-          color: diagnostic ? '#8d949c' : palette[instance.colorIndex % palette.length],
+          color: diagnostic ? '#8d949c' : colorOf(i),
           roughness: 0.72,
           metalness: 0.02,
           side: THREE.DoubleSide,
@@ -194,9 +204,18 @@ function carrierWireframe(model: DerivedModel): THREE.Object3D {
   );
 }
 
+/**
+ * 分量配色：与 `doc.palette` 分开，因为分量数与调色板长度没有关系，
+ * 借用调色板会让「5 个四面体」在 4 色调色板下出现两个同色的分量。
+ */
+const COMPONENT_COLORS = [
+  '#e15759', '#4e79a7', '#59a14f', '#f28e2b', '#b07aa1',
+  '#76b7b2', '#edc948', '#ff9da7', '#9c755f', '#bab0ac',
+];
+
 function centerlineLines(
   model: DerivedModel,
-  palette: readonly string[],
+  colorOf: (instanceIndex: number) => string,
   selectedId: string | null,
 ): THREE.Object3D {
   const group = new THREE.Group();
@@ -212,7 +231,7 @@ function centerlineLines(
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
     const line = new THREE.LineSegments(geometry, new THREE.LineBasicMaterial({
-      color: instance.id === selectedId ? '#ffffff' : palette[instance.colorIndex % palette.length],
+      color: instance.id === selectedId ? '#ffffff' : colorOf(i),
     }));
     line.userData.instanceId = instance.id;
     group.add(line);

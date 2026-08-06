@@ -20,6 +20,7 @@ const VIEW_MODES: { id: ViewMode; label: string }[] = [
   { id: 'paper', label: '纸张' },
   { id: 'skeleton', label: '骨架' },
   { id: 'diagnostic', label: '诊断' },
+  { id: 'component', label: '分量' },
 ];
 
 export function Viewport(): JSX.Element {

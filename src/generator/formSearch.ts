@@ -21,7 +21,8 @@ import {
 } from '../kernel/anchors.ts';
 import { buildCarrier, type Carrier } from '../kernel/carriers.ts';
 import { buildModel, type DerivedModel } from '../kernel/build.ts';
-import { buildPlacements } from '../kernel/placement.ts';
+import { buildPlacements, type UnitInstance } from '../kernel/placement.ts';
+import { fuseInstances } from '../kernel/fusion.ts';
 import { formatLinkingSpectrum, linkingSpectrum, type LinkingSpectrum } from '../kernel/linking.ts';
 import {
   closestPointsBetweenSegments, distance, dot, length, scale, sub, type Vec3,
@@ -173,10 +174,20 @@ export function stackCount(coords: FormCoords): number {
 /** 只由中心线得出的量：L2 的全部判据都建立在它上面 */
 export interface CenterlineSample {
   readonly instanceCount: number;
+  /**
+   * 融合之后的刚性分量数（06-form-space.md §13）。没有段重合时它等于 `instanceCount`，
+   * 这是绝大多数参数点的情形；FIT 那类点上 20 个实例会并成 5 个分量。
+   */
+  readonly componentCount: number;
+  /** 被合并掉的重合段位数：> 0 就说明这一点落在融合轨迹上 */
+  readonly fusedSegmentCount: number;
   readonly edgeLengthMm: number;
   /**
-   * 不同分量中心线之间的**全局**最小距离（mm）。它是这类结构唯一的可用净空来源，
+   * 不同**分量**中心线之间的**全局**最小距离（mm）。它是这类结构唯一的可用净空来源，
    * 决定纸带最大宽度与球的最小尺寸（§5.2）。
+   *
+   * 「分量」而不是「实例」：共用同一根杆的那些实例在实物上是一个刚体，
+   * 拿它们互相量间距量到的是 0，而那个 0 不是碰撞、是同一根杆被数了两遍（§13）。
    */
   readonly minGapMm: number;
   /**
@@ -241,6 +252,8 @@ function contactIsInterior(
  */
 export function sampleCenterlines(doc: PaperBallDocument, carrier: Carrier): CenterlineSample {
   const { instances } = buildPlacements(doc, carrier);
+  const fusion = fuseInstances(instances);
+  const componentOf = (i: UnitInstance): number => fusion.componentOfInstance.get(i.index) ?? -1;
   const loops = instances.map((i) => i.points);
   // 堆叠时各层边长不同（层缩放），取**最长**的一条作为 gapRatio 的基准：
   // 无量纲指标要偏保守，用最短边会把一摞层的可制作性算得比实际好。
@@ -254,6 +267,10 @@ export function sampleCenterlines(doc: PaperBallDocument, carrier: Carrier): Cen
   let minAtInterior = false;
   for (let i = 0; i < loops.length; i++) {
     for (let j = i + 1; j < loops.length; j++) {
+      // 同一个刚性分量内部不量间距：共用杆之间的 0 是同一根杆被数了两遍，
+      // 单元自己的相邻棱在顶点上本来就相接。不融合时这一条永远不触发，
+      // 于是遍历顺序与结果与旧实现逐字相同。
+      if (componentOf(instances[i]) === componentOf(instances[j])) continue;
       const a = loops[i];
       const b = loops[j];
       for (let p = 0; p < a.length; p++) {
@@ -272,6 +289,8 @@ export function sampleCenterlines(doc: PaperBallDocument, carrier: Carrier): Cen
   }
   return {
     instanceCount: instances.length,
+    componentCount: fusion.components.length,
+    fusedSegmentCount: fusion.mergedSegmentCount,
     edgeLengthMm,
     minGapMm: minGap,
     minAtInterior,
@@ -279,11 +298,13 @@ export function sampleCenterlines(doc: PaperBallDocument, carrier: Carrier): Cen
   };
 }
 
-/** 中心线闭合回路 + 它所属的捆，供 lk 计算使用 */
+/** 中心线闭合回路 + 它所属的捆与刚体，供 lk 计算使用 */
 export interface CenterlineLoop {
   readonly points: Vec3[];
   /** 见 `bundleKeyOf`：同一族、同一根锚点轴上的一摞同心层共用一个捆标识 */
   readonly bundleKey: string;
+  /** 同一个刚性分量（§13）的几条基本回路共用它；它们两两相接，lk 无定义 */
+  readonly componentKey: string;
 }
 
 /**
@@ -310,13 +331,32 @@ function bundleKeyOf(placementId: string, normal: Vec3): string {
   return `${placementId}|${axis}`;
 }
 
+/**
+ * lk 的分量是**融合之后的刚性分量**，回路取它的基本回路基（06-form-space.md §13）。
+ *
+ * 三种情形：
+ * - 单实例闭合回路（所有既有文档）：分量就是实例，回路基就是它自己、点序与环向逐字保留，
+ *   结果与旧实现完全相同；
+ * - 单实例开口纸带：没有回路，与旧实现一样被跳过；
+ * - 多实例分量（骨架单元的一份拷贝，或融合出来的四面体）：回路基有 E − V + 1 条。
+ *   这一档是新的——它让 FIT 那种「每条纸带都是开口的」结构第一次能判互锁。
+ */
 export function centerlineLoops(doc: PaperBallDocument, carrier: Carrier): CenterlineLoop[] {
-  return buildPlacements(doc, carrier).instances
-    .filter((i) => i.closed)
-    .map((i) => ({
-      points: [...i.points],
-      bundleKey: bundleKeyOf(i.placementId, i.planeNormal),
-    }));
+  const { instances } = buildPlacements(doc, carrier);
+  const byIndex = new Map(instances.map((i) => [i.index, i]));
+  const out: CenterlineLoop[] = [];
+  for (const comp of fuseInstances(instances).components) {
+    const members = comp.memberIndices.map((i) => byIndex.get(i)!);
+    // 捆：同一族、同一根锚点轴上的一摞同心层。分量内部的回路天然同捆
+    // （它们是一个刚体），所以只有「全体成员共用同一根轴」时才退回轴标识——
+    // 那正是单实例分量的情形，于是同心层的捆逐字不变。
+    const axes = new Set(members.map((m) => bundleKeyOf(m.placementId, m.planeNormal)));
+    const bundleKey = axes.size === 1 ? [...axes][0] : `component|${comp.id}`;
+    for (const cycle of comp.cycles) {
+      out.push({ points: [...cycle], bundleKey, componentKey: comp.id });
+    }
+  }
+  return out;
 }
 
 /** `centerlineLoops` 的结果直接喂给 `linkingSpectrum` */
@@ -325,6 +365,7 @@ export function linkingOfLoops(loops: readonly CenterlineLoop[]): LinkingSpectru
     loops.map((l) => l.points),
     undefined,
     loops.map((l) => l.bundleKey),
+    loops.map((l) => l.componentKey),
   );
 }
 

@@ -98,6 +98,9 @@ body {
   font-size: 12px;
 }
 .field-number { margin-top: 4px; }
+/* 禁用的字段仍然显示当前值与原因，只是不可编辑（例如 carrier 锚点上的相位/径向偏移） */
+.field.disabled .field-label, .field.disabled input { opacity: 0.45; }
+.field.disabled input { cursor: not-allowed; }
 .field small { display: block; color: var(--muted); font-size: 11px; margin-top: 3px; line-height: 1.4; }
 
 button {

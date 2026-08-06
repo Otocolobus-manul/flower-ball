@@ -20,6 +20,7 @@ import {
 } from './vfold.ts';
 import { measureClearance, type ClearanceReport } from './clearance.ts';
 import { analyzeCompound, formatFamilyHistogram, type CompoundReport } from './compound.ts';
+import { fuseInstances, type FusionReport } from './fusion.ts';
 import { buildRibbonMesh, buildRibbonOutline, type RibbonMesh, type RibbonOutline } from './ribbon.ts';
 import { hasErrors, type Diagnostic } from './diagnostics.ts';
 import {
@@ -77,6 +78,8 @@ export interface DerivedModel {
   readonly clearance: ClearanceReport;
   /** 多族（多 placement）文档的跨族关系；单族时 links 为空 */
   readonly compound: CompoundReport;
+  /** 刚性分量（06-form-space.md §13）：没有段重合时每个实例各自成一个分量 */
+  readonly fusion: FusionReport;
   readonly outlines: readonly RibbonOutline[];
   readonly meshes: readonly RibbonMesh[];
   readonly diagnostics: readonly Diagnostic[];
@@ -155,6 +158,9 @@ export function buildModel(doc: PaperBallDocument): DerivedModel {
   // 跨族互锁判定（06-form-space.md §7 第 1 条）。用标称中心线而不是位移后的：
   // 位移只作用于预览，拓扑不该随它变。单族文档在 analyzeCompound 里直接短路。
   const compound = analyzeCompound(doc.placements, instances, crossings);
+  // 刚性分量（06-form-space.md §13）。用标称中心线：位移只作用于预览，
+  // 「两条纸带是不是同一根杆」是标称几何的性质，不该随预览变。
+  const fusion = fuseInstances(instances);
 
   const outlines: RibbonOutline[] = [];
   const meshes: RibbonMesh[] = [];
@@ -313,12 +319,53 @@ export function buildModel(doc: PaperBallDocument): DerivedModel {
       hint: '增大径向偏移、减小纸带宽度或减少交叉密度',
     });
   }
+  // 段重合 = 融合（06-form-space.md §13）。这不是碰撞：两条纸带整段叠在一起，
+  // 说明实物上只有一条，若干实例因此被共用的杆件绑成了一个刚体。
+  // 结构是成立的（FIT 就落在这样一个点上），但**文档写法**不对——
+  // 当前这份文档会为每根共用杆生成两条纸带，BOM 与模板都会翻倍。
+  if (fusion.anyFusion) {
+    const fused = fusion.components.filter((c) => c.fusedByCoincidence);
+    const members = fused.reduce((n, c) => n + c.memberIndices.length, 0);
+    diagnostics.push({
+      code: 'structure/components-fused',
+      severity: 'warning',
+      confidence: 'checked',
+      message: `${fusion.mergedSegmentCount} 处中心线整段重合：${members} 个实例被共用杆件`
+        + `绑成 ${fused.length} 个刚性分量（端点最大偏差 ${fusion.maxResidualMm.toFixed(3)} mm，`
+        + `容差 ${fusion.toleranceMm.toFixed(3)} mm）。这是一个成立的结构，`
+        + '但当前文档会为每根共用杆各生成一条纸带，BOM 与模板因此翻倍',
+      instanceIds: fused[0]?.memberIds.slice(0, 2),
+      hint: '把这些实例改写成一个多回路单元（共用杆只画一次）；'
+        + '净空与 lk 已经按融合后的分量判定，不必去调宽度或相位'
+        // 融合出来的复合体（例如 FIT）上下关系是几何本身给定的，没有自由度。
+        // 强行要求沿每根杆严格交替无解，parity 求解器会放弃并留下几十条冲突，
+        // 位移再把纸带推得满是 Z 字弯、闭环扭转上百度——那一堆现象的**唯一**原因
+        // 是这个模式，与融合无关。不接这一句的话，用户看到的是几十条 parity 冲突
+        // 加几十条 closure/twist，没有一条指向真正该改的那个开关。
+        + (doc.weave.mode === 'alternating'
+          ? '。另外：交织模式是「交替上下」，而融合出来的复合体上下关系由几何本身给定、'
+            + '没有自由度，强行交替无解——先把它改成「不交替」，'
+            + 'parity 冲突与闭环扭转会一并消失'
+          : ''),
+    });
+  }
   // 两条不同实例的中心线真的相交（06-form-space.md §10 第 3 条）。
   // 五个互穿立方体、五个互穿八面体就是这样：它们的棱在标称位置上两两相交，
   // 距离恰好是 0，任何纸带宽度都让不开。这是**构型本身**的性质，
   // 不是「净空差一点」，所以要单独说清楚——否则用户会一直去调宽度。
-  // 单元自身平面内的自交由 unit/self-intersecting 负责，这里只看跨实例的。
-  const intersecting = crossings.filter((c) => c.a !== c.b && c.distanceMm < 1e-6);
+  //
+  // 同一个刚性分量内部的 0 不在此列：它要么是共用杆被数了两遍（融合），
+  // 要么是单元自己相邻两棱在顶点上相接。两者都由上面那条诊断负责，
+  // 在这里再判一次「任何宽度都做不出来」就是把一个成立的结构判死。
+  // 单元自身平面内的自交由 unit/self-intersecting 负责，这里只看跨分量的。
+  const sameComponent = (a: number, b: number): boolean => {
+    const ca = fusion.componentOfInstance.get(instances[a]?.index ?? -1);
+    const cb = fusion.componentOfInstance.get(instances[b]?.index ?? -1);
+    return ca !== undefined && ca === cb;
+  };
+  const intersecting = crossings.filter(
+    (c) => c.a !== c.b && c.distanceMm < 1e-6 && !sameComponent(c.a, c.b),
+  );
   if (intersecting.length > 0) {
     const pairs = new Set(intersecting.map((c) => `${c.a}|${c.b}`));
     diagnostics.push({
@@ -483,6 +530,7 @@ export function buildModel(doc: PaperBallDocument): DerivedModel {
     fold,
     clearance,
     compound,
+    fusion,
     outlines,
     meshes,
     diagnostics,
