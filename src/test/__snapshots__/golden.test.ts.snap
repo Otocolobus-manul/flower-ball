@@ -1,0 +1,115 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`FIT 预设的数值金标准 1`] = `
+"carrier=dodecahedron R=48mm
+unit=tetrahedron L=78.5mm w=8mm
+instances=30 crossings=60 triangles=19320
+parityConflicts=0 components=60
+minNonDesignClearance=1.14mm
+minCrossingClearance=1.93mm
+maxDisplacement=0.00mm
+vFold=90° depth=2.83mm flips=0 maxSeparation=3.87mm
+level=fabrication-candidate errors=0
+pieces=5 pages=2 steps=11
+bom A qty=6 strip=102.5x8mm creases=2
+bom B qty=6 strip=102.5x8mm creases=2
+bom C qty=6 strip=102.5x8mm creases=2
+bom D qty=6 strip=102.5x8mm creases=2
+bom E qty=6 strip=102.5x8mm creases=2
+diag info vfold/profile
+diag warning fabrication/note
+diag warning fabrication/note
+diag warning fabrication/note
+diag warning fabrication/note"
+`;
+
+exports[`三十个互穿菱形的数值金标准（第一个非正多边形单元） 1`] = `
+"carrier=dodecahedron R=56mm
+unit=poly4/rot2 L=98.0mm w=5.5mm
+instances=30 crossings=480 triangles=95040
+parityConflicts=0 components=480
+minNonDesignClearance=0.66mm
+minCrossingClearance=0.75mm
+maxDisplacement=0.00mm
+vFold=90° depth=1.94mm flips=0 maxSeparation=6.08mm
+level=fabrication-candidate errors=0
+pieces=2 pages=4 steps=91
+bom A qty=30 strip=407.0x5.5mm creases=4
+diag info vfold/profile
+diag warning fabrication/note
+diag warning fabrication/note"
+`;
+
+exports[`二十个尖角三角形的数值金标准（尖角造型 = 能折的那种星） 1`] = `
+"carrier=dodecahedron R=48mm
+unit=poly6/rot3 L=33.4mm w=5.5mm
+instances=20 crossings=90 triangles=33120
+parityConflicts=0 components=90
+minNonDesignClearance=Infinitymm
+minCrossingClearance=1.72mm
+maxDisplacement=0.00mm
+vFold=90° depth=1.94mm flips=0 maxSeparation=3.40mm
+level=fabrication-candidate errors=0
+pieces=1 pages=2 steps=61
+bom A qty=20 strip=215.5x5.5mm creases=6
+diag info vfold/profile
+diag warning fabrication/note"
+`;
+
+exports[`关闭交织后的金标准（用于对比位移与净空的影响） 1`] = `
+"carrier=dodecahedron R=48mm
+unit=p5 L=51.5mm w=5.5mm
+instances=12 crossings=60 triangles=25200
+parityConflicts=0 components=60
+minNonDesignClearance=1.30mm
+minCrossingClearance=0.50mm
+maxDisplacement=0.00mm
+vFold=90° depth=1.94mm flips=0 maxSeparation=3.37mm
+level=fabrication-candidate errors=0
+pieces=1 pages=1 steps=37
+bom A qty=12 strip=272.5x5.5mm creases=5
+diag info vfold/profile
+diag warning fabrication/note
+diag warning fabrication/note"
+`;
+
+exports[`组合预设的数值金标准（内层 12 五边形 + 外层 20 三角形） 1`] = `
+"carrier=dodecahedron R=80mm
+unit=p5 L=85.8mm w=5.5mm
+instances=32 crossings=330 triangles=82080
+families=内层五边形:12,外层三角形:20
+crossFamilyLinked=60
+parityConflicts=0 components=330
+minNonDesignClearance=2.56mm
+minCrossingClearance=0.67mm
+maxDisplacement=0.00mm
+vFold=90° depth=1.94mm flips=0 maxSeparation=3.57mm
+level=fabrication-candidate errors=0
+pieces=3 pages=3 steps=99
+bom A qty=20 strip=264.3x5.5mm creases=3
+bom B qty=12 strip=444.0x5.5mm creases=5
+diag info compound/families-linked
+diag info vfold/profile
+diag warning fabrication/note
+diag warning fabrication/note
+diag warning fabrication/note
+diag warning fabrication/note
+diag warning fabrication/note"
+`;
+
+exports[`默认 golden path 的数值金标准 1`] = `
+"carrier=dodecahedron R=48mm
+unit=p5 L=51.5mm w=5.5mm
+instances=12 crossings=60 triangles=25200
+parityConflicts=0 components=1
+minNonDesignClearance=1.30mm
+minCrossingClearance=0.50mm
+maxDisplacement=0.00mm
+vFold=90° depth=1.94mm flips=0 maxSeparation=3.37mm
+level=fabrication-candidate errors=0
+pieces=1 pages=1 steps=37
+bom A qty=12 strip=272.5x5.5mm creases=5
+diag info vfold/profile
+diag warning fabrication/note
+diag warning fabrication/note"
+`;
