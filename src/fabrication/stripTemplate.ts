@@ -114,8 +114,15 @@ export function buildStripLayout(input: StripLayoutInput): StripLayout {
   // 相邻折线在纸带内不能相交：两条折线各自占用 (w/2)/tan(γ) 的轴向跨度，
   // 两者之和必须小于它们之间的边长，否则这个角折不出来。
   const errors: string[] = [];
+  // 先查「拐角本身是不是直的」。这一条必须排在跨度检查前面：γ → 0 时
+  // (w/2)/tan(γ) → ∞，跨度检查会照实打印一个天文数字（实测 1.6e16 mm），
+  // 而那个数字对读的人毫无意义——真正的事实是「这个拐角不存在」。
+  const straight = creases.findIndex((c) => Math.abs(c.angleRad) < STRAIGHT_CREASE_RAD);
+  if (straight >= 0) {
+    errors.push(degenerateCornerMessage(creases[straight], straight, creases.length));
+  }
   let worst: { corner: number; needMm: number; haveMm: number } | null = null;
-  for (let k = 0; k < creases.length; k++) {
+  for (let k = 0; k < creases.length && straight < 0; k++) {
     const next = creases[(k + 1) % creases.length];
     const half = (a: StripCrease): number => widthMm / 2 / Math.tan(Math.abs(a.angleRad));
     const needMm = half(creases[k]) + half(next);
@@ -205,6 +212,8 @@ function buildOpenStripLayout(input: StripLayoutInput): StripLayout {
     }
   }
   // 两端各自的折线占用不同，取占用大的那端做判据
+  const flat = creases.findIndex((c) => Math.abs(c.angleRad) < STRAIGHT_CREASE_RAD);
+  if (flat >= 0) errors.push(degenerateCornerMessage(creases[flat], flat, creases.length));
   const minTab = Math.max(span(endTab.creaseAngleRad[0]), span(endTab.creaseAngleRad[1]));
   if (endTab.lengthMm < minTab) {
     errors.push(
@@ -307,4 +316,36 @@ export function creaseEndpoints(
   const cx = crease.atMm - pieceStartMm;
   const dx = widthMm / 2 / Math.tan(crease.angleRad);
   return { from: [cx - dx, 0], to: [cx + dx, widthMm] };
+}
+
+/**
+ * 折角小到这个值就当「这个拐角不存在」（三点共线）。
+ *
+ * 0.5° 不是随手取的：折线占用的轴向跨度是 `(w/2)/tan(γ)`，
+ * 5 mm 宽的纸带在 0.5° 上已经要 286 mm——比任何一条边都长得多。
+ * 也就是说这个阈值以下的拐角在实物上一律折不出来，
+ * 用不着再去比它到底差多少毫米。
+ */
+const STRAIGHT_CREASE_RAD = (0.5 * Math.PI) / 180;
+
+/**
+ * 「拐角是直的」这条错误的措辞。
+ *
+ * 不打印 `(w/2)/tan(γ)`：γ → 0 时它是天文数字（实测 1.6e16 mm），
+ * 而那个数字说的不是「差多少」，是「除以零」。
+ * 真正的事实是这个多边形少了一个拐角——譬如尖角比调到「凹角拉直」的那个值
+ * （k = 3 时正好是 2.00 = 1/cos60°）时，6 个顶点的尖角三角形退化成一个普通三角形，
+ * 剩下 3 个点只是浮在边上的共线点。
+ */
+function degenerateCornerMessage(
+  crease: StripCrease,
+  index: number,
+  total: number,
+): string {
+  const deg = (Math.abs(crease.angleRad) * 180) / Math.PI;
+  return `第 ${index + 1} 个折角几乎是直的（折线与纸带轴成 ${deg.toFixed(3)}°）：`
+    + '三点共线，这里没有真正的拐角，折线与纸带几乎平行，折不出来。'
+    + `这个单元名义上有 ${total} 个拐角，实际只有更少几个。`
+    + '尖角多边形把「尖角比」调到「凹角拉直」的那个值时就会这样'
+    + '（k = 3 时是 2.00）——把它调大一些，或者直接换成边数更少的正多边形。';
 }

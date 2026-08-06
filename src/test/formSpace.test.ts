@@ -352,25 +352,33 @@ describe('§8 形状搜索', () => {
    * 这不是调参调出来的，是把 §10 第 2 条那一档接进搜索的直接后果——
    * 它一直在文档里写着「目前最好折的一个形状」，但搜索给不出来，只能手调。
    *
-   * 同时要记住「好折」与「能做小」不是同一件事：`edgePerWidth` 最小的是尖角，
-   * 而 `minCarrierRadiusMm` 最小的仍然是正多边形（faces/p5 35 mm、vertices/p3 36 mm）。
-   * 前者说的是「同样长的边能用多宽的纸带」，后者说的是「5 mm 下限下球要多大」，
-   * 两者被 s 隔开：尖角的最优点普遍落在更小的 s 上，边短了球反而要更大。
+   * **一条被推翻的结论。** `sizeRange` 的上界原来是 1.15，那时目录里
+   * `minCarrierRadiusMm` 最小的是正多边形，于是记下了「好折与能做小不是同一件事，
+   * 要做小球仍选正多边形」。放开上界到 1.6 之后这条不成立了——
+   * 尖角多边形的最优点大多落在 `s > 1.15`，被旧域**切掉了**，
+   * 于是它们只能退到一个更差的点上，R_min 因此虚高。现在两项都是尖角领先。
+   *
+   * 教训不是「结论错了」，是**搜索域的边界会伪装成结论**：
+   * 域内的最优点看上去就是最优点，没有任何东西提示它其实贴在墙上。
    */
-  it('全流程给出的目录：尖角多边形占据最好折的前几位', () => {
+  it('全流程给出的目录：尖角多边形在「好折」与「能做小」两项上都领先', () => {
     const { candidates, rejected } = searchForms(base);
     expect(candidates.length).toBeGreaterThanOrEqual(14);
     // 结果按 边长/最大宽 升序，越小越好折
     const order = candidates.map((c) => c.structure.id);
-    expect(order.slice(0, 8).every((id) => id.includes('spike'))).toBe(true);
+    expect(order.slice(0, 7).every((id) => id.includes('spike'))).toBe(true);
     expect(order[0]).toBe('faces/spike10');
     // 交付预设那个尖角三角形在目录里（linkingBudget 取 60 时它会被整个判没）
     expect(order).toContain('vertices/spike3');
-    // 正多边形仍然是「能做最小的球」那一档
+    // R_min 最小的两个也是尖角
     const bySize = [...candidates].sort(
       (a, b) => a.metrics.minCarrierRadiusMm - b.metrics.minCarrierRadiusMm,
     );
-    expect(bySize.slice(0, 2).map((c) => c.structure.id).sort()).toEqual(['faces/p5', 'vertices/p3']);
+    expect(bySize.slice(0, 2).every((c) => c.structure.frame === 'spiked')).toBe(true);
+    // 最好的那个只要 R ≈ 22 mm——旧域（s ≤ 1.15）下同一个结构要 45 mm
+    expect(bySize[0].metrics.minCarrierRadiusMm).toBeLessThan(30);
+    // 而它确实用到了旧域外的尺寸
+    expect(candidates.some((c) => c.coords.sizeFactor > 1.15)).toBe(true);
     for (let i = 1; i < candidates.length; i++) {
       expect(candidates[i].metrics.edgePerWidth)
         .toBeGreaterThanOrEqual(candidates[i - 1].metrics.edgePerWidth);
@@ -386,15 +394,26 @@ describe('§8 形状搜索', () => {
     expect(rejected.every((r) => r.reason.length > 0)).toBe(true);
   }, 120000);
 
+  /**
+   * §5.3 记的是「30 正方形要 R ≈ 168 mm」——那是 `sizeRange` 上界还在 1.15 时量的。
+   * 放开到 1.6 之后搜索找到 `s = 1.089` 的点，R_min 降到 79 mm。
+   * 数变了，但这条用例守的东西没变：**尺寸后果要提前说**，
+   * 而 30 正方形仍然是目录里最费球的几个之一（默认花球只要 36 mm）。
+   */
   it('30 正方形要很大的球——尺寸后果必须提前说，而不是最后一步炸出来', () => {
     const { candidates } = searchForms(base, {
       domains: ['edges'], minSides: 4, maxSides: 4, frames: ['regular'],
     });
     expect(candidates).toHaveLength(1);
-    // §5.3：30 正方形在 5 mm 下限下需要 R ≈ 168 mm 的球
-    expect(candidates[0].metrics.minCarrierRadiusMm).toBeGreaterThan(120);
+    expect(candidates[0].metrics.minCarrierRadiusMm).toBeGreaterThan(70);
     expect(candidates[0].metrics.edgePerWidth).toBeGreaterThan(20);
-  }, 60000);
+    // 比默认花球费得多：那是 36 mm
+    const pentagon = searchForms(base, {
+      domains: ['faces'], minSides: 5, maxSides: 5, frames: ['regular'],
+    }).candidates[0];
+    expect(candidates[0].metrics.minCarrierRadiusMm)
+      .toBeGreaterThan(pentagon.metrics.minCarrierRadiusMm * 2);
+  }, 120000);
 
   it('搜索可取消，且取消后返回已经找到的部分', () => {
     let calls = 0;

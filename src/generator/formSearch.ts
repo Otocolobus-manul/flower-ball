@@ -584,8 +584,14 @@ export interface ScanOptions {
 
 const DEFAULT_SCAN: Required<Omit<ScanOptions, 'shouldCancel'>> = {
   phaseCount: 6,
-  sizeRange: [0.45, 1.15],
-  sizeSteps: 8,
+  // 上界 1.6 而不是 1.15：**交付的菱形预设 s = 1.3207 本来落在域外**，
+  // 搜索连自己那份预设都复现不了。手调也很容易走到更大的 s
+  // （实测有人在 s = 1.5 上调出了一个像样的形状，而搜索永远不会提它）。
+  // 单元外接半径大于母体半径不是反常的事：菱形与大五边形都靠伸到球外去互穿。
+  sizeRange: [0.45, 1.6],
+  // 10 而不是 8：域从 0.7 宽扩到 1.15 宽，步数跟着抬一点，
+  // 免得分辨率被稀释（0.0875 → 0.115 每步，细化再往下磨）
+  sizeSteps: 10,
   distanceRange: [0, 1.3],
   distanceSteps: 8,
   // 3 而不是 8：形状参数是第四条轴，粗扫是四重循环，点数按它线性涨。

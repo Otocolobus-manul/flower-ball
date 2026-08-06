@@ -20,6 +20,8 @@ import {
   spikedPolygonParams, spikedPolygonPath, starPolygonParams, starPolygonPath,
   straightNotchSpikeRatio,
 } from '../kernel/stripFrame.ts';
+import { buildStripLayout } from '../fabrication/stripTemplate.ts';
+import { cross, dot, normalize, sub, type Vec3 } from '../kernel/math.ts';
 import type { FramePath, PaperBallDocument, StripFrameUnit } from '../domain/types.ts';
 
 const framePathOf = (d: PaperBallDocument): FramePath => (d.units[0] as StripFrameUnit).path;
@@ -221,5 +223,64 @@ describe('20 个尖角三角形预设', () => {
     const round = validateDocument(JSON.parse(JSON.stringify(doc)));
     expect(buildModel(round).instances.map((i) => i.points))
       .toEqual(model.instances.map((i) => i.points));
+  });
+});
+
+describe('尖角比落在「凹角拉直」上：报「这个拐角不存在」，而不是一个天文数字', () => {
+  /**
+   * UI 上的尖角比滑块下限是 1，所以手调**能**落到 `1/cos(π/k)` 上
+   * （k = 3 时正好是 2.00，还是滑块步长 0.05 的整数倍——很容易撞上）。
+   * 那里凹角的折角精确为 0，而模板的跨度判据是 `(w/2)/tan(γ)`：
+   * 除以零，实测打印出 16191503888298770.0 mm。
+   *
+   * 那个数字说的不是「差多少」，是「除以零」。真正的事实是这个多边形
+   * 少了 k 个拐角——2k 个顶点里有 k 个只是浮在边上的共线点。
+   */
+  const straight = straightNotchSpikeRatio(3);
+
+  it('拉直比上的尖角三角形，三个凹角的折角精确为 0', () => {
+    const pts = framePoints(spikedPolygonPath(3, 60, straight));
+    const n = pts.length;
+    const turns = pts.map((_, i) => {
+      const a = normalize(sub(pts[(i + 1) % n], pts[i]));
+      const b = normalize(sub(pts[(i + 2) % n], pts[(i + 1) % n]));
+      return Math.atan2(dot(cross(a, b), [0, 0, 1] as Vec3), dot(a, b));
+    });
+    const flat = turns.filter((t) => Math.abs(t) < 1e-9);
+    expect(flat).toHaveLength(3);
+  });
+
+  it('模板报的是「折角几乎是直的」，消息里没有天文数字', () => {
+    const layout = buildStripLayout({
+      segmentLengthsMm: Array.from({ length: 6 }, () => 60),
+      // 凹角为 0、尖角为 2π/3：拉直比上的尖角三角形
+      turnAnglesRad: [0, (2 * Math.PI) / 3, 0, (2 * Math.PI) / 3, 0, (2 * Math.PI) / 3],
+      widthMm: 5,
+      glueTabMm: 15,
+      foldAllowanceMm: 0,
+      spliceTabMm: 15,
+      maxPieceLengthMm: 277,
+    });
+    expect(layout.errors).toHaveLength(1);
+    expect(layout.errors[0]).toContain('几乎是直的');
+    expect(layout.errors[0]).toContain('三点共线');
+    // 关键：不再出现 (w/2)/tan(0) 那个数。任何超过 10 位的数字都是它。
+    expect(layout.errors[0]).not.toMatch(/\d{10,}/);
+  });
+
+  it('正常的尖角比照常给出「需要多少 mm」那条消息', () => {
+    // 尖角比 2.4（交付预设用的值）：凹角 −11°，跨度大但有限
+    const layout = buildStripLayout({
+      segmentLengthsMm: Array.from({ length: 6 }, () => 20),
+      turnAnglesRad: [-0.1918, 2.2862, -0.1918, 2.2862, -0.1918, 2.2862],
+      widthMm: 5,
+      glueTabMm: 15,
+      foldAllowanceMm: 0,
+      spliceTabMm: 15,
+      maxPieceLengthMm: 277,
+    });
+    expect(layout.errors[0]).toContain('折线在纸带内相交');
+    expect(layout.errors[0]).not.toContain('几乎是直的');
+    expect(layout.errors[0]).not.toMatch(/\d{10,}/);
   });
 });
