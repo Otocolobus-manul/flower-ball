@@ -1,6 +1,8 @@
+import { useState } from 'react';
 import { NumberField, Section, SelectField } from '../components/Field.tsx';
 import { CoordSlider } from '../components/CoordSlider.tsx';
 import { readCoords, writeCoords, type LayerCoords } from '../../generator/legality.ts';
+import { snapToFusion, structureOfLayer } from '../../generator/formSearch.ts';
 import {
   activeLayer, activePlacement, applyDocument, selectInstance, selectLayer, selectPlacement, useAppState,
 } from '../store.ts';
@@ -750,6 +752,12 @@ export function DesignPanel(): JSX.Element {
                 + '**d 才是「交错还是套着」的旋钮**：深 d 区（d ≈ 1/3）单元切进球心附近才谈得上互穿'}
               onChange={(v) => setCoords({ ...coords, distanceFactor: v }, '修改轴距')}
             />
+            <SnapToFusionButton
+              doc={doc}
+              placementIndex={placementIndex}
+              layerIndex={layerIndex}
+              coords={coords}
+            />
           </>
         ) : (
           <p className="hint">
@@ -947,6 +955,69 @@ export function DesignPanel(): JSX.Element {
           />
         </label>
       </Section>
+    </div>
+  );
+}
+
+/**
+ * 把坐标吸到最近的融合点（06-form-space.md §13.8）。
+ *
+ * 为什么它不能是「自动生成」里的一条：那条流水线的目标函数是 `max gapRatio`，
+ * 而融合点上不同分量的距离恰好是 0——它是那个目标函数的**极小值**，
+ * 搜索朝相反方向走。吸附走的是相反的目标（把「离整段重合还差多少」降到 0），
+ * 两者合不成一趟扫描，所以它是一个**从当前参数出发**的局部算子，
+ * 位置也就该在参数旁边而不是在搜索面板里。
+ *
+ * 吸不到时把原因写出来而不是静默不动：局部下降够不着是常态，
+ * 用户需要知道是「这里没有」还是「离得太远」。
+ */
+function SnapToFusionButton(props: {
+  doc: PaperBallDocument;
+  placementIndex: number;
+  layerIndex: number;
+  coords: LayerCoords;
+}): JSX.Element | null {
+  const { doc, placementIndex, layerIndex, coords } = props;
+  const [note, setNote] = useState<string | null>(null);
+  const structure = structureOfLayer(doc, placementIndex, layerIndex);
+  if (!structure) return null;
+
+  return (
+    <div className="field">
+      <div className="button-row">
+        <button
+          type="button"
+          onClick={() => {
+            const snapped = snapToFusion(doc, structure, {
+              phaseDeg: coords.phaseDeg,
+              sizeFactor: coords.sizeFactor,
+              distanceFactor: coords.distanceFactor,
+            });
+            if (!snapped) {
+              setNote('从当前参数下降不到融合点。它是局部算子——先把参数挪到附近再试，'
+                + '这不代表这个结构没有融合点。');
+              return;
+            }
+            setNote(`吸到了：${snapped.componentCount} 个刚性分量、`
+              + `${snapped.mergedSegmentCount} 处段重合（${snapped.evaluated} 次评估）。`
+              + '接下来到诊断面板点「写回」，把共用杆合并成一个多回路单元。');
+            applyDocument(
+              (d) => writeCoords(d, placementIndex, layerIndex, {
+                phaseDeg: snapped.coords.phaseDeg,
+                sizeFactor: snapped.coords.sizeFactor,
+                distanceFactor: snapped.coords.distanceFactor,
+              }),
+              '吸附到融合点',
+            );
+          }}
+        >
+          吸附到融合点
+        </button>
+      </div>
+      <small className="hint">
+        {note ?? '把坐标往「不同单元的边整段重合」的方向拉：重合意味着实物上只有一根杆，'
+          + '若干平面框会因此绑成一个刚体（20 个三角形 → 5 个四面体就是这么来的）。'}
+      </small>
     </div>
   );
 }

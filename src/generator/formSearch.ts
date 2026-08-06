@@ -32,8 +32,8 @@ import { touchDocument } from '../domain/document.ts';
 import { quantize } from '../domain/rng.ts';
 import type { FramePath, PaperBallDocument, StripFrameUnit } from '../domain/types.ts';
 import {
-  nominalEdgeLengthMm, rhombusPath, scaleFrameToEdgeLength, spikedPolygonPath,
-  straightNotchSpikeRatio,
+  frameRotationalOrder, nominalEdgeLengthMm, rhombusAcuteDeg, rhombusPath,
+  scaleFrameToEdgeLength, spikedPolygonParams, spikedPolygonPath, straightNotchSpikeRatio,
 } from '../kernel/stripFrame.ts';
 
 export const FORM_SEARCH_VERSION = 'form-search-v1';
@@ -202,6 +202,48 @@ function labelOfStructure(structure: FormStructure, coords: FormCoords): string 
     return `${structure.sides}尖角多边形纸带框（尖角比 ${(shape ?? 0).toFixed(2)}）`;
   }
   return `菱形纸带框（锐角 ${(shape ?? 0).toFixed(1)}°）`;
+}
+
+/**
+ * 反查：一份文档的某一层落在哪个结构上。
+ *
+ * 枚举是「造出所有结构」，这是反过来的一步——界面上手调出来的设计要接进
+ * 那些以结构为入口的算子（`snapToFusion`）时需要它。
+ * 认不出来（骨架单元、或形状不是三种形态之一）就返回 null，不硬凑一个。
+ */
+export function structureOfLayer(
+  doc: PaperBallDocument,
+  placementIndex: number,
+  layerIndex: number,
+): FormStructure | null {
+  const placement = doc.placements[placementIndex];
+  const layer = placement?.layers[layerIndex];
+  const unit = doc.units.find((u) => u.id === layer?.unitId);
+  if (!placement || !unit || unit.family !== 'strip-frame') return null;
+  if (placement.anchorDomain === 'carrier') return null;
+
+  const path = unit.path;
+  const order = frameRotationalOrder(path);
+  const spike = path.kind === 'polygon' ? spikedPolygonParams(path) : null;
+  const rhombusDeg = path.kind === 'polygon' ? rhombusAcuteDeg(path) : null;
+
+  const frames: readonly FrameKind[] = path.kind === 'regular-polygon' ? ['regular']
+    : spike ? ['spiked']
+      : rhombusDeg !== null ? ['rhombus']
+        : [];
+  if (frames.length === 0) return null;
+
+  // 走枚举本身而不是就地拼一个：这样结构的每个字段（相容律、相位周期、
+  // 形状取值域）都与搜索里用的那份逐字同源，不会两处各写一份
+  const sides = spike ? spike.points : path.kind === 'regular-polygon' ? path.sides : 4;
+  return enumerateStructures({
+    domains: [placement.anchorDomain],
+    frames,
+    minSides: Math.min(3, sides),
+    maxSides: Math.max(10, sides),
+    includeUnfolded: true,
+    carrierFamily: doc.carrier.family,
+  }).find((s) => s.rotationalOrder === order && s.sides === sides) ?? null;
 }
 
 /** 把形状参数夹到结构的取值域里；没有形状参数的结构返回 null */

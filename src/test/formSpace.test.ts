@@ -18,12 +18,15 @@ import {
 } from '../kernel/linking.ts';
 import {
   calibrateForm, enumerateStructures, formDocument, framePathFor, sampleCenterlines,
-  searchCoords, searchForms,
+  searchCoords, searchForms, structureOfLayer,
 } from '../generator/formSearch.ts';
 import {
   buildUnitGeometry, frameRotationalOrder, straightNotchSpikeRatio,
 } from '../kernel/stripFrame.ts';
-import { createDefaultDocument } from '../domain/document.ts';
+import {
+  createCompoundDocument, createDefaultDocument, createFitDocument,
+  createRhombiDocument, createSpikedDocument, createStackedDocument,
+} from '../domain/document.ts';
 import { length, type Vec3 } from '../kernel/math.ts';
 import type { PaperBallDocument, StripFrameUnit } from '../domain/types.ts';
 
@@ -261,6 +264,31 @@ describe('§8 形状搜索', () => {
     expect(spiked.sides).toBe(regular.sides);
     expect(spiked.rotationalOrder).toBe(regular.rotationalOrder);
     expect(spiked.frame).not.toBe(regular.frame);
+  });
+
+  /**
+   * 反查是枚举的逆向：界面上手调出来的设计要接进以结构为入口的算子
+   * （`snapToFusion`）时需要它。走 `enumerateStructures` 本身而不是就地拼一个，
+   * 于是结构的每个字段（相容律、相位周期、形状取值域）都与搜索里用的那份同源。
+   */
+  it('structureOfLayer 认得出每个预设落在哪个结构上', () => {
+    expect(structureOfLayer(createDefaultDocument(), 0, 0)?.id).toBe('faces/p5');
+    expect(structureOfLayer(createSpikedDocument(), 0, 0)?.id).toBe('vertices/spike3');
+    expect(structureOfLayer(createRhombiDocument(), 0, 0)?.id).toBe('edges/rhombus');
+    expect(structureOfLayer(createStackedDocument(), 0, 0)?.id).toBe('vertices/p3');
+    // 多族文档逐族反查，各是各的
+    expect(structureOfLayer(createCompoundDocument(), 0, 0)?.id).toBe('faces/p5');
+    expect(structureOfLayer(createCompoundDocument(), 1, 0)?.id).toBe('vertices/p3');
+    // 骨架单元不在这条枚举里：认不出来就返回 null，不硬凑一个
+    expect(structureOfLayer(createFitDocument(), 0, 0)).toBeNull();
+
+    // 反查出来的形状取值域要真的包住那个预设自己的形状参数
+    const spiked = structureOfLayer(createSpikedDocument(), 0, 0)!;
+    expect(spiked.shapeRange![0]).toBeLessThanOrEqual(2.4);
+    expect(spiked.shapeRange![1]).toBeGreaterThanOrEqual(2.4);
+    const rhombus = structureOfLayer(createRhombiDocument(), 0, 0)!;
+    expect(rhombus.shapeRange![0]).toBeLessThanOrEqual(82);
+    expect(rhombus.shapeRange![1]).toBeGreaterThanOrEqual(82);
   });
 
   it('framePathFor 造出来的路径外接半径正确，旋转对称阶与结构一致', () => {

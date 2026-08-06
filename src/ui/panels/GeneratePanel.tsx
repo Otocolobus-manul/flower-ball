@@ -97,6 +97,15 @@ function FormSearchSection(): JSX.Element {
                     <span>φ {fmt(c.coords.phaseDeg)}°</span>
                     <span>s {fmt(c.coords.sizeFactor, 3)}</span>
                     <span>d {fmt(c.coords.distanceFactor, 3)}</span>
+                    {/* 形状参数是第四条连续坐标，不显示的话三个尖角比不同的候选长得一模一样 */}
+                    {c.coords.shapeParam !== undefined && (
+                      <span>
+                        {c.structure.frame === 'rhombus' ? '锐角' : '尖角比'}
+                        {' '}
+                        {fmt(c.coords.shapeParam, c.structure.frame === 'rhombus' ? 1 : 3)}
+                        {c.structure.frame === 'rhombus' ? '°' : ''}
+                      </span>
+                    )}
                     <span>杆间距 {fmt(c.metrics.minGapMm, 2)} mm</span>
                   </div>
                   <p className="hint">

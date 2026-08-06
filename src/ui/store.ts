@@ -271,13 +271,15 @@ export async function generate(budget = 8): Promise<void> {
  * 需要一份 strip-frame 单元当模板——骨架单元的结构由单元自身决定，不在这条枚举里。
  */
 export function canSearchForms(doc: PaperBallDocument): boolean {
-  // 枚举的是**单族、正多边形**的结构坐标：组合多一个「两族相对相位」的自由度，
-  // 一般多边形则多出整个形状本身（顶点坐标不是能穷举的离散坐标）。
-  // 两种情况直接跑都会把设计改写掉，所以不提供（06-form-space.md §7.3 / §10）。
+  // 枚举的是**单族**的结构坐标：组合多一个「两族相对相位」的自由度，
+  // 直接跑会把第二族丢掉（06-form-space.md §7.3 第 4 条）。
+  //
+  // 单元只要求是 `strip-frame`：形态（正多边形 / 尖角 / 菱形）自 v0.8 起是
+  // 枚举的一部分，搜索会按结构自己造路径，所以载入一个尖角候选之后
+  // **还能再搜**——以前这里卡着 `regular-polygon`，载入完就搜不动了。
+  // 骨架单元仍然不在这条枚举里：它的结构由单元自身决定。
   const unit = doc.units[0];
-  return unit?.family === 'strip-frame'
-    && unit.path.kind === 'regular-polygon'
-    && doc.placements.length === 1;
+  return unit?.family === 'strip-frame' && doc.placements.length === 1;
 }
 
 export async function searchForms(options: FormSearchOptions = {}): Promise<void> {
