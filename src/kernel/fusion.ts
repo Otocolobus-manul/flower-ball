@@ -257,6 +257,63 @@ export function fuseInstances(
   };
 }
 
+/**
+ * 离「整段重合」还差多远——融合点的**目标函数**（06-form-space.md §13.8）。
+ *
+ * `fuseInstances` 只在段已经重合（落在容差内）时才报残差，所以它没法用来
+ * **找**融合点：域里绝大多数地方一处重合都没有，它一律返回 0 处合并、残差 0。
+ * 这里量的是相反的东西：不同刚体之间**最接近重合**的那一对段还差多少。
+ *
+ * 残差取「两端各自对上的最大偏差」，两种配对方式里取小的——段是无向的。
+ * 用**两端都要对上**而不是最小距离，正是「重合」与「相交」的分界（§13.3）：
+ * 相交只有一个内点对上，两端差得远，残差因此很大；只有整段叠合才趋于 0。
+ * 所以把它降到 0 会走到融合点，不会走到穿模点。
+ *
+ * 无量纲化用段长：搜索要在不同尺寸的结构之间可比。
+ *
+ * ### 跳过谁，用**先验**的拷贝分组，不能用检测出来的融合分量
+ *
+ * 拿 `fuseInstances` 的分量去跳，目标函数会在**目标处自毁**：走到融合点时
+ * 那些段刚好被合并进同一个分量，于是被跳过，函数转而报「下一近的那一对」——
+ * 一个大得多的数。实测这会在精确 FIT 点上从 5e-4 跳到 0.437，
+ * 景观在最低点长出一根尖刺，下降永远够不到底。
+ *
+ * 所以只跳同一份**拷贝**（`copyKeyOf`，骨架单元自带的多回路）：
+ * 那一档是先验的，不随坐标变，函数因此在整个域上连续。
+ */
+export interface CoincidenceProbe {
+  readonly residualMm: number;
+  readonly segmentLengthMm: number;
+  /** `residualMm / segmentLengthMm`：0 就是精确融合 */
+  readonly residualRatio: number;
+}
+
+export function nearestCoincidence(instances: readonly UnitInstance[]): CoincidenceProbe {
+  let best = Infinity;
+  let bestLength = 0;
+  for (let i = 0; i < instances.length; i++) {
+    for (let j = i + 1; j < instances.length; j++) {
+      if (copyKeyOf(instances[i]) === copyKeyOf(instances[j])) continue;
+      for (const [a0, a1] of segmentsOf(instances[i])) {
+        for (const [b0, b1] of segmentsOf(instances[j])) {
+          const residual = Math.min(
+            Math.max(distance(a0, b0), distance(a1, b1)),
+            Math.max(distance(a0, b1), distance(a1, b0)),
+          );
+          if (residual < best) {
+            best = residual;
+            bestLength = Math.max(distance(a0, a1), distance(b0, b1));
+          }
+        }
+      }
+    }
+  }
+  if (!Number.isFinite(best) || bestLength <= 0) {
+    return { residualMm: Infinity, segmentLengthMm: 0, residualRatio: Infinity };
+  }
+  return { residualMm: best, segmentLengthMm: bestLength, residualRatio: best / bestLength };
+}
+
 /** 实例中心线的各段；闭合时补上收尾那一段 */
 function* segmentsOf(inst: UnitInstance): Generator<[Vec3, Vec3]> {
   const pts = inst.points;

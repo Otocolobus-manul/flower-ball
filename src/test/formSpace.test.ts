@@ -17,11 +17,15 @@ import {
   formatLinkingSpectrum, linkingNumber, linkingNumberInDirection, linkingSpectrum,
 } from '../kernel/linking.ts';
 import {
-  calibrateForm, enumerateStructures, formDocument, sampleCenterlines, searchCoords, searchForms,
+  calibrateForm, enumerateStructures, formDocument, framePathFor, sampleCenterlines,
+  searchCoords, searchForms,
 } from '../generator/formSearch.ts';
+import {
+  buildUnitGeometry, frameRotationalOrder, straightNotchSpikeRatio,
+} from '../kernel/stripFrame.ts';
 import { createDefaultDocument } from '../domain/document.ts';
 import { length, type Vec3 } from '../kernel/math.ts';
-import type { PaperBallDocument } from '../domain/types.ts';
+import type { PaperBallDocument, StripFrameUnit } from '../domain/types.ts';
 
 /** 全文与 06-form-space.md 一致：R = 48 mm 的十二面体 */
 const R = 48;
@@ -198,15 +202,76 @@ describe('§5.1 Gauss linking number', () => {
 
 describe('§8 形状搜索', () => {
   it('L1 只枚举相容结构，includeUnfolded 才放完整轨道模式进来', () => {
-    expect(enumerateStructures().map((s) => s.id)).toEqual([
+    // 只看正多边形那一档时，枚举与形态引入之前逐字相同
+    expect(enumerateStructures({ frames: ['regular'] }).map((s) => s.id)).toEqual([
       'faces/p5', 'faces/p10',
       'vertices/p3', 'vertices/p6', 'vertices/p9',
       'edges/p4', 'edges/p6', 'edges/p8', 'edges/p10',
     ]);
     expect(enumerateStructures().every((s) => s.folded)).toBe(true);
-    const all = enumerateStructures({ includeUnfolded: true });
+    const all = enumerateStructures({ includeUnfolded: true, frames: ['regular'] });
     expect(all).toHaveLength(3 * 8);
     expect(all.filter((s) => !s.folded).length).toBe(3 * 8 - 9);
+  });
+
+  /**
+   * 相容律读的是**旋转对称阶**而不是顶点数（§3），三种形态因此各有各的相容集：
+   * 正 p 边形阶 = p，k 尖角多边形阶 = k（顶点数 2k），菱形阶 = 2（顶点数 4）。
+   * 菱形只在 2 次棱轴上折叠，这与交付的「三十个互穿菱形」预设一致。
+   */
+  it('L1 三种形态：尖角跟着尖角数相容，菱形只落在棱轴上', () => {
+    const ids = enumerateStructures().map((s) => s.id);
+    expect(ids.filter((id) => id.includes('spike'))).toEqual([
+      'faces/spike5', 'faces/spike10',
+      'vertices/spike3', 'vertices/spike6', 'vertices/spike9',
+      'edges/spike4', 'edges/spike6', 'edges/spike8', 'edges/spike10',
+    ]);
+    expect(ids.filter((id) => id.includes('rhombus'))).toEqual(['edges/rhombus']);
+
+    for (const s of enumerateStructures()) {
+      // 相容律：轴阶整除旋转对称阶
+      expect(s.rotationalOrder % (s.axisOrder ?? 1)).toBe(0);
+      expect(s.phasePeriodDeg).toBeCloseTo(360 / s.rotationalOrder, 9);
+      // 只有带形状参数的形态才有取值域，且缺省值落在域内
+      if (s.frame === 'regular') expect(s.shapeRange).toBeNull();
+      else {
+        expect(s.shapeRange).not.toBeNull();
+        expect(s.defaultShape!).toBeGreaterThanOrEqual(s.shapeRange![0]);
+        expect(s.defaultShape!).toBeLessThanOrEqual(s.shapeRange![1]);
+      }
+    }
+  });
+
+  it('L1 形状参数的取值域避开退化点：尖角比 > 1、菱形锐角 ≠ 90°', () => {
+    for (const s of enumerateStructures({ frames: ['spiked'] })) {
+      // 下界是「凹角被拉直」的那个比（1/cos(π/k)），恒 > 1：
+      // 比 = 1 时 2k 个顶点落在同一半径上，成了正 2k 边形，阶从 k 跳到 2k
+      expect(s.shapeRange![0]).toBeGreaterThan(1);
+      expect(s.shapeRange![0]).toBeGreaterThan(straightNotchSpikeRatio(s.sides));
+    }
+    const rhombus = enumerateStructures({ frames: ['rhombus'] })[0];
+    // 90° 是正方形，阶从 2 跳到 4
+    expect(rhombus.shapeRange![1]).toBeLessThan(90);
+  });
+
+  it('L1 形态进结构签名：3 尖角与正 3 边形不会被当成同一个结构', () => {
+    const spiked = enumerateStructures({ frames: ['spiked'] }).find((s) => s.id === 'vertices/spike3')!;
+    const regular = enumerateStructures({ frames: ['regular'] }).find((s) => s.id === 'vertices/p3')!;
+    // 两者的 sides 与 rotationalOrder 都是 3，只有 frame 分得开它们
+    expect(spiked.sides).toBe(regular.sides);
+    expect(spiked.rotationalOrder).toBe(regular.rotationalOrder);
+    expect(spiked.frame).not.toBe(regular.frame);
+  });
+
+  it('framePathFor 造出来的路径外接半径正确，旋转对称阶与结构一致', () => {
+    for (const s of enumerateStructures()) {
+      const path = framePathFor(s, 40, s.defaultShape);
+      const geo = buildUnitGeometry({
+        ...(base.units[0] as StripFrameUnit), path,
+      });
+      expect(geo.circumradiusMm).toBeCloseTo(40, 6);
+      expect(frameRotationalOrder(path)).toBe(s.rotationalOrder);
+    }
   });
 
   it('L2 的种子锚点优化不改变结果：一个种子的群轨道就是完整轨道', () => {
@@ -254,12 +319,30 @@ describe('§8 形状搜索', () => {
     expect(buildModel(candidate.document).metrics.instanceCount).toBe(12);
   });
 
-  it('全流程给出的目录：12 五边形与 20 三角形排在最好折的两位', () => {
+  /**
+   * 把形态提成结构坐标之后，目录的头部整个换了人：**前八名全是尖角多边形**。
+   * 这不是调参调出来的，是把 §10 第 2 条那一档接进搜索的直接后果——
+   * 它一直在文档里写着「目前最好折的一个形状」，但搜索给不出来，只能手调。
+   *
+   * 同时要记住「好折」与「能做小」不是同一件事：`edgePerWidth` 最小的是尖角，
+   * 而 `minCarrierRadiusMm` 最小的仍然是正多边形（faces/p5 35 mm、vertices/p3 36 mm）。
+   * 前者说的是「同样长的边能用多宽的纸带」，后者说的是「5 mm 下限下球要多大」，
+   * 两者被 s 隔开：尖角的最优点普遍落在更小的 s 上，边短了球反而要更大。
+   */
+  it('全流程给出的目录：尖角多边形占据最好折的前几位', () => {
     const { candidates, rejected } = searchForms(base);
-    expect(candidates.length).toBeGreaterThanOrEqual(4);
+    expect(candidates.length).toBeGreaterThanOrEqual(14);
     // 结果按 边长/最大宽 升序，越小越好折
     const order = candidates.map((c) => c.structure.id);
-    expect(order.slice(0, 2).sort()).toEqual(['faces/p5', 'vertices/p3']);
+    expect(order.slice(0, 8).every((id) => id.includes('spike'))).toBe(true);
+    expect(order[0]).toBe('faces/spike10');
+    // 交付预设那个尖角三角形在目录里（linkingBudget 取 60 时它会被整个判没）
+    expect(order).toContain('vertices/spike3');
+    // 正多边形仍然是「能做最小的球」那一档
+    const bySize = [...candidates].sort(
+      (a, b) => a.metrics.minCarrierRadiusMm - b.metrics.minCarrierRadiusMm,
+    );
+    expect(bySize.slice(0, 2).map((c) => c.structure.id).sort()).toEqual(['faces/p5', 'vertices/p3']);
     for (let i = 1; i < candidates.length; i++) {
       expect(candidates[i].metrics.edgePerWidth)
         .toBeGreaterThanOrEqual(candidates[i - 1].metrics.edgePerWidth);
@@ -276,7 +359,9 @@ describe('§8 形状搜索', () => {
   }, 120000);
 
   it('30 正方形要很大的球——尺寸后果必须提前说，而不是最后一步炸出来', () => {
-    const { candidates } = searchForms(base, { domains: ['edges'], minSides: 4, maxSides: 4 });
+    const { candidates } = searchForms(base, {
+      domains: ['edges'], minSides: 4, maxSides: 4, frames: ['regular'],
+    });
     expect(candidates).toHaveLength(1);
     // §5.3：30 正方形在 5 mm 下限下需要 R ≈ 168 mm 的球
     expect(candidates[0].metrics.minCarrierRadiusMm).toBeGreaterThan(120);
@@ -286,6 +371,7 @@ describe('§8 形状搜索', () => {
   it('搜索可取消，且取消后返回已经找到的部分', () => {
     let calls = 0;
     const { candidates } = searchForms(base, { shouldCancel: () => ++calls > 200 });
-    expect(candidates.length).toBeLessThan(9);
+    // 完整目录是 16 个（三种形态）；取消必须让它停在半路
+    expect(candidates.length).toBeLessThan(16);
   }, 60000);
 });

@@ -12,7 +12,7 @@
 ```bash
 npm install
 npm run dev        # http://localhost:5173
-npm test           # 228 个性质测试与金标准快照
+npm test           # 238 个性质测试与金标准快照
 npm run build      # 类型检查 + 生产构建
 ```
 

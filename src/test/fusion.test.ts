@@ -15,7 +15,7 @@ import { buildPlacements } from '../kernel/placement.ts';
 import { skeletonSpec } from '../kernel/skeleton.ts';
 import {
   componentDegrees, componentEdgeLengths, cycleBasis, fuseInstances, isRewriteFailure,
-  rewriteFusedDocument,
+  nearestCoincidence, rewriteFusedDocument,
 } from '../kernel/fusion.ts';
 import { buildFabricationPlan } from '../fabrication/plan.ts';
 import { linkingNumber } from '../kernel/linking.ts';
@@ -24,6 +24,7 @@ import type { PaperBallDocument } from '../domain/types.ts';
 import { distance, length } from '../kernel/math.ts';
 import {
   centerlineLoops, enumerateStructures, formDocument, linkingOfLoops, sampleCenterlines,
+  snapToFusion,
 } from '../generator/formSearch.ts';
 
 /**
@@ -460,5 +461,109 @@ describe('§13.7 写回：把融合结果变成一份不再画重的文档', () 
     expect(isRewriteFailure(result)).toBe(true);
     if (!isRewriteFailure(result)) return;
     expect(result.error).toContain('轨道');
+  });
+});
+
+describe('§13.8 吸附：把坐标往重合方向拉，找出融合点', () => {
+  const STRUCTURE = enumerateStructures({ frames: ['regular'] })
+    .find((s) => s.id === 'vertices/p3')!;
+
+  it('目标函数在精确 FIT 点上确实趋于 0', () => {
+    const { instances } = instancesAt(FIT_POINT);
+    expect(nearestCoincidence(instances).residualRatio).toBeLessThan(1e-3);
+  });
+
+  /**
+   * 这一条守的是一个**曾经把目标函数在目标处毁掉**的写法。
+   *
+   * `nearestCoincidence` 要跳过「同一个刚体内部」的段对。第一版拿
+   * `fuseInstances` 检测出来的分量去跳——结果走到融合点时那些段刚好被合并进
+   * 同一个分量，于是被跳过，函数转而报「下一近的那一对」：
+   * 实测在精确 FIT 点上从 5e-4 跳到 0.437，景观在最低点长出一根尖刺。
+   * 现在只跳先验的拷贝分组，函数在整个域上连续。
+   */
+  it('景观在 FIT 点附近是个干净的谷，最低点没有尖刺', () => {
+    const R = createDefaultDocument().carrier.circumradiusMm;
+    const carrier = buildCarrier('dodecahedron', R);
+    const at = (dPhase: number): number => {
+      const doc = formDocument(createDefaultDocument(), STRUCTURE, {
+        ...FIT_POINT, phaseDeg: FIT_POINT.phaseDeg + dPhase,
+      }, 5, [0]);
+      return nearestCoincidence(buildPlacements(doc, carrier).instances).residualRatio;
+    };
+    const bottom = at(0);
+    // 两侧单调上升，谷底最低——不是"谷底突然冒出一个大值"
+    for (const d of [1, 2, 4, 8]) {
+      expect(at(d)).toBeGreaterThan(bottom);
+      expect(at(-d)).toBeGreaterThan(bottom);
+      expect(at(d)).toBeGreaterThan(at(d / 2));
+      expect(at(-d)).toBeGreaterThan(at(-d / 2));
+    }
+  });
+
+  it('从附近的起点能吸到 FIT：20 个三角形并成 5 个分量、30 根共用杆', () => {
+    const base = createDefaultDocument();
+    for (const start of [
+      { phaseDeg: 35, sizeFactor: 0.92, distanceFactor: 0.36 },
+      { phaseDeg: 42, sizeFactor: 0.97, distanceFactor: 0.30 },
+    ]) {
+      const snapped = snapToFusion(base, STRUCTURE, start);
+      expect(snapped, JSON.stringify(start)).not.toBeNull();
+      expect(snapped!.componentCount).toBe(5);
+      expect(snapped!.mergedSegmentCount).toBe(30);
+      // 相位收得很紧；s 与 d 只需落进融合容差内，不必精确等于理想值
+      expect(snapped!.coords.phaseDeg).toBeCloseTo(FIT_POINT.phaseDeg, 0);
+    }
+  });
+
+  /**
+   * 吸附与写回是配套的两步：吸附把坐标拉进**融合容差**内（残差 ~1e-3 段长），
+   * 写回的 `symmetrizeComponent` 再把顶点吸到精确对称上。
+   * 单独任何一步都不够——吸附给不出精确对称的顶点，
+   * 写回则要求段已经落在容差内才认得出是同一根杆。
+   */
+  it('吸附之后能直接写回成 5 份四面体骨架', () => {
+    const base = createDefaultDocument();
+    const carrier = buildCarrier('dodecahedron', base.carrier.circumradiusMm);
+    const snapped = snapToFusion(base, STRUCTURE, {
+      phaseDeg: 35, sizeFactor: 0.92, distanceFactor: 0.36,
+    });
+    expect(snapped).not.toBeNull();
+
+    const doc = formDocument(base, STRUCTURE, snapped!.coords, 5.5);
+    const result = rewriteFusedDocument(doc, buildPlacements(doc, carrier).instances);
+    expect(isRewriteFailure(result)).toBe(false);
+    if (isRewriteFailure(result)) return;
+    expect(result.componentCount).toBe(5);
+    expect(result.stripCount).toBe(30);
+    expect(result.stabilizerOrder).toBe(12);
+
+    const model = buildModel(result.doc);
+    expect(model.metrics.instanceCount).toBe(30);
+    expect(model.fusion.anyFusion).toBe(false);
+  });
+
+  it('起点太远时返回 null，而不是硬吸到一个不相干的点', () => {
+    const base = createDefaultDocument();
+    // 局部下降：这个起点不在 FIT 的吸引域里
+    expect(snapToFusion(base, STRUCTURE, {
+      phaseDeg: 45, sizeFactor: 1.05, distanceFactor: 0.20,
+    })).toBeNull();
+  });
+
+  /**
+   * 域里不止 FIT 一个融合点。从交付的「20 三角形」代表点出发，
+   * 下降会走到另一处：20 个三角形并成**一个**连通分量（而不是 5 个四面体）。
+   * 记在这里是为了说明吸附找到的是「离起点最近的那个融合点」，
+   * 不是「那个融合点」——它是局部算子，没有全局性可言。
+   */
+  it('不同起点吸到不同的融合点', () => {
+    const base = createDefaultDocument();
+    const other = snapToFusion(base, STRUCTURE, {
+      phaseDeg: 20, sizeFactor: 0.63, distanceFactor: 0.93,
+    });
+    expect(other).not.toBeNull();
+    expect(other!.mergedSegmentCount).toBe(30);
+    expect(other!.componentCount).not.toBe(5);
   });
 });

@@ -22,7 +22,7 @@ import {
 import { buildCarrier, type Carrier } from '../kernel/carriers.ts';
 import { buildModel, type DerivedModel } from '../kernel/build.ts';
 import { buildPlacements, type UnitInstance } from '../kernel/placement.ts';
-import { fuseInstances } from '../kernel/fusion.ts';
+import { fuseInstances, nearestCoincidence } from '../kernel/fusion.ts';
 import { formatLinkingSpectrum, linkingSpectrum, type LinkingSpectrum } from '../kernel/linking.ts';
 import {
   closestPointsBetweenSegments, distance, dot, length, scale, sub, type Vec3,
@@ -30,7 +30,11 @@ import {
 import type { SymmetryGroupId } from '../kernel/symmetry.ts';
 import { touchDocument } from '../domain/document.ts';
 import { quantize } from '../domain/rng.ts';
-import type { PaperBallDocument, StripFrameUnit } from '../domain/types.ts';
+import type { FramePath, PaperBallDocument, StripFrameUnit } from '../domain/types.ts';
+import {
+  nominalEdgeLengthMm, rhombusPath, scaleFrameToEdgeLength, spikedPolygonPath,
+  straightNotchSpikeRatio,
+} from '../kernel/stripFrame.ts';
 
 export const FORM_SEARCH_VERSION = 'form-search-v1';
 
@@ -40,6 +44,23 @@ const FIXED_TIMESTAMP = '1970-01-01T00:00:00.000Z';
 // ---------------------------------------------------------------------------
 // L1 结构坐标
 // ---------------------------------------------------------------------------
+
+/**
+ * 平面框的形态（06-form-space.md §10）。
+ *
+ * 它是**结构**坐标而不是连续坐标：正多边形连续变不成菱形，也变不成尖角多边形。
+ * 但每种形态自己带一个**连续**的形状参数（尖角比、菱形锐角），
+ * 那个参数落在 `FormCoords.shapeParam` 里，与 (φ, s, d) 一起搜。
+ *
+ * 形状参数的两个端点是**退化点**，枚举时要避开：
+ * - 尖角比 = 1 时 2k 个顶点落在同一个半径上，成了正 2k 边形，旋转对称阶从 k 跳到 2k；
+ * - 菱形锐角 = 90° 时成了正方形，阶从 2 跳到 4。
+ *
+ * 落在退化点上不是「非法」，那是**另一个结构**——该由它自己那条枚举给出，
+ * 而不是让这一条悄悄滑过去（滑过去的后果是实例数变了、形状换了，
+ * 但结构 id 还写着原来那个）。
+ */
+export type FrameKind = 'regular' | 'spiked' | 'rhombus';
 
 /**
  * 一个**结构**：改动它就换了一个形状，而不是同一个形状的微调。
@@ -52,14 +73,25 @@ export interface FormStructure {
   readonly id: string;
   readonly symmetry: SymmetryGroupId;
   readonly anchorDomain: AnchorDomain;
+  readonly frame: FrameKind;
+  /** 正多边形的边数 / 尖角多边形的尖角数；菱形为 4（顶点数） */
   readonly sides: number;
+  /**
+   * 单元自身绕轴的旋转对称阶 m。**相容律读的是它，不是顶点数**（§3）：
+   * 菱形有 4 个顶点但 m = 2，k 尖角多边形有 2k 个顶点但 m = k。相位周期也是 360/m。
+   */
+  readonly rotationalOrder: number;
   /** 锚点轴的阶 n；`carrier` 为 null */
   readonly axisOrder: number | null;
-  /** 轨道是否折叠成「每个锚点一份」（相容律 n | p） */
+  /** 轨道是否折叠成「每个锚点一份」（相容律 n | m） */
   readonly folded: boolean;
   readonly anchorCount: number;
-  /** 相位周期（度）= 360/p */
+  /** 相位周期（度）= 360/m */
   readonly phasePeriodDeg: number;
+  /** 形态自带的连续形状参数的取值域；`regular` 没有，为 null */
+  readonly shapeRange: readonly [number, number] | null;
+  /** 形状参数的缺省值（粗扫的起点） */
+  readonly defaultShape: number | null;
   readonly label: string;
 }
 
@@ -67,6 +99,8 @@ export interface EnumerateOptions {
   readonly domains?: readonly AnchorDomain[];
   readonly minSides?: number;
   readonly maxSides?: number;
+  /** 枚举哪些形态。默认三种全枚举——尖角三角形是目前最好折的一档（间距比 0.1502） */
+  readonly frames?: readonly FrameKind[];
   /**
    * true 时把不相容的 (域, p) 也枚举出来，标记为「完整轨道模式」。
    * 默认关闭：这些构型在当前尺寸域里必然自穿，只有用户明确要才生成。
@@ -80,6 +114,7 @@ export function enumerateStructures(options: EnumerateOptions = {}): FormStructu
   const domains = options.domains ?? (['faces', 'vertices', 'edges'] as const);
   const minSides = options.minSides ?? 3;
   const maxSides = options.maxSides ?? 10;
+  const frames = options.frames ?? (['regular', 'spiked', 'rhombus'] as const);
   const carrier = buildCarrier(options.carrierFamily ?? 'dodecahedron', 1);
 
   const out: FormStructure[] = [];
@@ -87,25 +122,123 @@ export function enumerateStructures(options: EnumerateOptions = {}): FormStructu
     if (anchorDomain === 'carrier') continue; // 骨架单元的结构由单元自己决定，不在这条枚举里
     const axisOrder = ANCHOR_AXIS_ORDER[anchorDomain];
     const anchorCount = anchorsFor(carrier.mesh, anchorDomain).length;
-    for (let sides = minSides; sides <= maxSides; sides++) {
-      const folded = isOrbitFolded(anchorDomain, sides);
-      if (!folded && !options.includeUnfolded) continue;
+
+    type Spec = Pick<FormStructure,
+      'id' | 'frame' | 'sides' | 'rotationalOrder' | 'shapeRange' | 'defaultShape'>
+      & { readonly shapeLabel: string };
+    const push = (spec: Spec): void => {
+      const folded = isOrbitFolded(anchorDomain, spec.rotationalOrder);
+      if (!folded && !options.includeUnfolded) return;
       out.push({
-        id: `${anchorDomain}/p${sides}`,
+        id: spec.id,
+        frame: spec.frame,
+        sides: spec.sides,
+        rotationalOrder: spec.rotationalOrder,
+        shapeRange: spec.shapeRange,
+        defaultShape: spec.defaultShape,
         symmetry: 'icosahedral-rotation',
         anchorDomain,
-        sides,
         axisOrder,
         folded,
         anchorCount,
-        phasePeriodDeg: 360 / sides,
+        phasePeriodDeg: 360 / spec.rotationalOrder,
         label: folded
-          ? `${anchorCount} 个正 ${sides} 边形（${anchorDomain}）`
-          : `正 ${sides} 边形完整轨道（${anchorDomain}，不折叠）`,
+          ? `${anchorCount} 个${spec.shapeLabel}（${anchorDomain}）`
+          : `${spec.shapeLabel}完整轨道（${anchorDomain}，不折叠）`,
+      });
+    };
+
+    if (frames.includes('regular')) {
+      for (let sides = minSides; sides <= maxSides; sides++) {
+        push({
+          id: `${anchorDomain}/p${sides}`,
+          frame: 'regular',
+          sides,
+          rotationalOrder: sides,
+          shapeRange: null,
+          defaultShape: null,
+          shapeLabel: `正 ${sides} 边形`,
+        });
+      }
+    }
+    if (frames.includes('spiked')) {
+      for (let points = minSides; points <= maxSides; points++) {
+        // 凹角被拉直的那个比（1/cos(π/k)）：小于它尖角还没真的凸出来，
+        // 只是个圆钝的多边形。搜索域从它往上取，退化端（比 = 1）因此在域外。
+        const straight = straightNotchSpikeRatio(points);
+        push({
+          id: `${anchorDomain}/spike${points}`,
+          frame: 'spiked',
+          sides: points,
+          rotationalOrder: points,
+          shapeRange: [straight * 1.05, straight * 2],
+          defaultShape: straight * 1.2,
+          shapeLabel: `${points} 尖角多边形`,
+        });
+      }
+    }
+    if (frames.includes('rhombus')) {
+      // 菱形只有一个形状参数（锐角），顶点数固定 4、旋转对称阶固定 2。
+      // 90° 是退化点（正方形，阶跳到 4），所以上界取 88。
+      push({
+        id: `${anchorDomain}/rhombus`,
+        frame: 'rhombus',
+        sides: 4,
+        rotationalOrder: 2,
+        shapeRange: [40, 88],
+        defaultShape: 82,
+        shapeLabel: '菱形',
       });
     }
   }
   return out;
+}
+
+/** 单元标签：形状参数进标签，否则三个尖角比不同的结构在 UI 上长得一模一样 */
+function labelOfStructure(structure: FormStructure, coords: FormCoords): string {
+  const shape = clampShape(structure, coords.shapeParam);
+  if (structure.frame === 'regular') return `正${structure.sides}边形纸带框`;
+  if (structure.frame === 'spiked') {
+    return `${structure.sides}尖角多边形纸带框（尖角比 ${(shape ?? 0).toFixed(2)}）`;
+  }
+  return `菱形纸带框（锐角 ${(shape ?? 0).toFixed(1)}°）`;
+}
+
+/** 把形状参数夹到结构的取值域里；没有形状参数的结构返回 null */
+export function clampShape(structure: FormStructure, value: number | undefined): number | null {
+  if (!structure.shapeRange) return null;
+  const [lo, hi] = structure.shapeRange;
+  return Math.min(hi, Math.max(lo, value ?? structure.defaultShape ?? lo));
+}
+
+/**
+ * 按结构与形状参数造出单元路径，外接半径固定为给定值。
+ * L2 的内循环与 L3 的交付文档走的是同一条，免得两处各写一份缩放换算。
+ */
+export function framePathFor(
+  structure: FormStructure,
+  circumradiusMm: number,
+  shapeParam: number | null,
+): FramePath {
+  if (structure.frame === 'regular') {
+    return {
+      kind: 'regular-polygon',
+      sides: structure.sides,
+      edgeLengthMm: 2 * circumradiusMm * Math.sin(Math.PI / structure.sides),
+    };
+  }
+  if (structure.frame === 'spiked') {
+    // 外接半径就是尖顶半径 Rt。先按边长 1 造一份量出比例再整体缩放，
+    // 免得把「Rt 与边长」的闭式在这里重写一遍——那是 stripFrame 的事，
+    // 抄一份就多出一个会与它不一致的真相。
+    const ratio = shapeParam ?? structure.defaultShape ?? 2;
+    const probe = spikedPolygonPath(structure.sides, 1, ratio);
+    const probeR = probe.verticesMm.reduce((m, [x, y]) => Math.max(m, Math.hypot(x, y)), 0);
+    return spikedPolygonPath(structure.sides, circumradiusMm / probeR, ratio);
+  }
+  // 菱形：外接半径是长对角线的一半 = 边长 · cos(锐角/2)
+  const acute = shapeParam ?? structure.defaultShape ?? 82;
+  return rhombusPath(circumradiusMm / Math.cos((acute * Math.PI) / 360), acute);
 }
 
 // ---------------------------------------------------------------------------
@@ -122,6 +255,14 @@ export interface FormCoords {
   readonly phaseDeg: number;
   readonly sizeFactor: number;
   readonly distanceFactor: number;
+  /**
+   * 形态自带的连续形状参数：尖角多边形的尖角比、菱形的锐角（度）。
+   * `regular` 没有形状参数，这里恒为 undefined——它的形状被边数完全决定。
+   *
+   * 它是**第四条连续坐标**而不是结构坐标：尖角比连续变，形状连续变，
+   * 旋转对称阶不变（域两端的退化点已经被 `shapeRange` 排除在外）。
+   */
+  readonly shapeParam?: number;
   /** 同心层堆叠。缺省（或 count = 1）时就是单层，与堆叠出现之前逐字相同。 */
   readonly stack?: StackCoords;
 }
@@ -376,10 +517,22 @@ export interface ScanOptions {
   readonly sizeSteps?: number;
   readonly distanceRange?: readonly [number, number];
   readonly distanceSteps?: number;
+  /** 形状参数（尖角比 / 菱形锐角）的粗扫点数。正多边形没有形状参数，这一档不生效 */
+  readonly shapeSteps?: number;
   /**
    * 粗扫后按 gapRatio 降序最多对多少个点算 lk（lk 是全对计算，比间距贵得多）。
    * 这是预算不是名额：排在前面的点被 lk 判为退化时会继续往下找，
    * 而不是就此宣告这个结构无解。
+   *
+   * **它不能取小。** 按 gapRatio 降序排，排在最前面的恰恰是**最松散**的那些点——
+   * 单元小到互相够不着时间距最大，而它们一个都锁不住别人。
+   * 实测（默认花球的 s 轴）：`s = 0.5` 的间距比 0.184 是全程最大的，lk 却全是 0。
+   * 于是预算会被这一片系统性地吃掉，而真正的解排在后面。
+   * 原来的 60 是只有正多边形时定的；加入尖角形态后它把 `vertices/spike3`
+   * ——目录里最好折的那个形状——整个判没了（240 就找得到，`formSpace.test.ts` 固化）。
+   *
+   * 提高预算对**有解**的结构几乎不花钱：找到第一个通过的就停，
+   * 60 与 600 实测都是 2.4 s。代价只落在真正无解的结构上。
    */
   readonly linkingBudget?: number;
   /** 坐标下降细化轮数；0 表示只要粗扫结果 */
@@ -393,7 +546,10 @@ const DEFAULT_SCAN: Required<Omit<ScanOptions, 'shouldCancel'>> = {
   sizeSteps: 8,
   distanceRange: [0, 1.3],
   distanceSteps: 8,
-  linkingBudget: 60,
+  // 3 而不是 8：形状参数是第四条轴，粗扫是四重循环，点数按它线性涨。
+  // 粗扫只需要落进正确的吸引域，剩下的交给坐标下降去磨。
+  shapeSteps: 3,
+  linkingBudget: 240,
   refineRounds: 2,
 };
 
@@ -486,18 +642,29 @@ export function searchCoords(
     return ev.sample(coords);
   };
 
+  // 形状参数是第四条连续坐标（尖角比 / 菱形锐角）。正多边形没有它，
+  // 下面那层循环退化成一次，粗扫点数与形态引入之前逐字相同。
+  const shapeValues = structure.shapeRange
+    ? Array.from(
+      { length: Math.max(1, opt.shapeSteps) },
+      (_, i) => lerp1(structure.shapeRange![0], structure.shapeRange![1], i, Math.max(1, opt.shapeSteps)),
+    )
+    : [undefined];
+
   // ---- 粗扫 ----
   const scanned: { coords: FormCoords; sample: CenterlineSample }[] = [];
   for (let pi = 0; pi < opt.phaseCount; pi++) {
     if (options.shouldCancel?.()) return null;
     const phaseDeg = (structure.phasePeriodDeg * pi) / opt.phaseCount;
-    for (let si = 0; si < opt.sizeSteps; si++) {
-      const sizeFactor = lerp1(opt.sizeRange[0], opt.sizeRange[1], si, opt.sizeSteps);
-      for (let di = 0; di < opt.distanceSteps; di++) {
-        const distanceFactor = lerp1(opt.distanceRange[0], opt.distanceRange[1], di, opt.distanceSteps);
-        const coords = { phaseDeg, sizeFactor, distanceFactor };
-        const sample = evaluate(coords);
-        if (sample) scanned.push({ coords, sample });
+    for (const shapeParam of shapeValues) {
+      for (let si = 0; si < opt.sizeSteps; si++) {
+        const sizeFactor = lerp1(opt.sizeRange[0], opt.sizeRange[1], si, opt.sizeSteps);
+        for (let di = 0; di < opt.distanceSteps; di++) {
+          const distanceFactor = lerp1(opt.distanceRange[0], opt.distanceRange[1], di, opt.distanceSteps);
+          const coords = { phaseDeg, sizeFactor, distanceFactor, shapeParam };
+          const sample = evaluate(coords);
+          if (sample) scanned.push({ coords, sample });
+        }
       }
     }
   }
@@ -521,6 +688,9 @@ export function searchCoords(
   let stepPhase = structure.phasePeriodDeg / opt.phaseCount / 2;
   let stepSize = (opt.sizeRange[1] - opt.sizeRange[0]) / opt.sizeSteps / 2;
   let stepDist = (opt.distanceRange[1] - opt.distanceRange[0]) / opt.distanceSteps / 2;
+  let stepShape = structure.shapeRange
+    ? (structure.shapeRange[1] - structure.shapeRange[0]) / Math.max(1, opt.shapeSteps) / 2
+    : 0;
   for (let round = 0; round < opt.refineRounds; round++) {
     if (options.shouldCancel?.()) break;
     const neighbours: FormCoords[] = [
@@ -531,6 +701,15 @@ export function searchCoords(
       { ...refined.coords, distanceFactor: refined.coords.distanceFactor + stepDist },
       { ...refined.coords, distanceFactor: Math.max(0, refined.coords.distanceFactor - stepDist) },
     ];
+    // 形状参数与其余三条一起细化。夹到域内而不是让它跑出去：域的两端是退化点
+    // （尖角比 1 = 正 2k 边形、锐角 90° = 正方形），越过去就换了一个结构，
+    // 而实例数判据会把它淘汰掉——看上去像「这个方向走不通」，其实是走到别人家了。
+    if (structure.shapeRange) {
+      const here = clampShape(structure, refined.coords.shapeParam) ?? 0;
+      for (const delta of [stepShape, -stepShape]) {
+        neighbours.push({ ...refined.coords, shapeParam: clampShape(structure, here + delta)! });
+      }
+    }
     for (const coords of neighbours) {
       const sample = evaluate(coords);
       if (!sample || sample.gapRatio <= refined.sample.gapRatio) continue;
@@ -541,6 +720,7 @@ export function searchCoords(
     stepPhase /= 2;
     stepSize /= 2;
     stepDist /= 2;
+    stepShape /= 2;
   }
   return { ...refined, evaluated };
 }
@@ -587,6 +767,107 @@ const DEFAULT_STACK_SCAN: Required<Omit<StackScanOptions, 'shouldCancel'>> = {
  * 搜索只负责在**给定的 k 上**把 `(Δφ, Δd, Δs)` 摆到最松。
  * `stackCostReport` 把这个代价按 k 列出来，供调用方权衡。
  */
+// ---------------------------------------------------------------------------
+// 融合点吸附（06-form-space.md §13.8）
+// ---------------------------------------------------------------------------
+
+export interface SnapResult {
+  readonly coords: FormCoords;
+  /** 最接近重合的那一对段还差多少（相对段长） */
+  readonly residualRatio: number;
+  /** 吸附之后 `fuseInstances` 数出来的刚性分量数 */
+  readonly componentCount: number;
+  /** 合并掉的重合段位数；0 表示没吸到融合点上 */
+  readonly mergedSegmentCount: number;
+  readonly evaluated: number;
+}
+
+export interface SnapOptions {
+  /** 坐标下降的轮数；每轮步长减半 */
+  readonly rounds?: number;
+  /** 初始步长（相位按周期的比例，s/d 按绝对值） */
+  readonly phaseStepDeg?: number;
+  readonly sizeStep?: number;
+  readonly distanceStep?: number;
+  /** 残差比降到它以下就算吸到了 */
+  readonly toleranceRatio?: number;
+  readonly shouldCancel?: () => boolean;
+}
+
+/**
+ * 把坐标**往重合方向吸**，找出融合点（§13）。
+ *
+ * 为什么 `searchCoords` 找不到它：融合点是参数域里的**零测度点**，
+ * 而那条搜索的目标函数是 `max gapRatio`——融合点上不同分量的距离恰好是 0，
+ * 于是它是目标函数的一个**极小值**，粗扫扫不中，坐标下降还会主动从它身边跑开。
+ * 换句话说，那条搜索不是"没找到"，是**朝相反方向走**。
+ *
+ * 所以这里换一个目标函数：`nearestCoincidence` 的残差比，往 0 走。
+ * 它与 `gapRatio` 不是同一个量的正负号——残差要求两端都对上，
+ * 所以降它会走到整段重合（融合），不会走到一个内点相交（穿模）。
+ *
+ * **只能从近处吸。** 这是局部下降，不是全局搜索：起点要已经落在融合点的吸引域里。
+ * 调用方通常从 `searchCoords` 的代表点或用户当前的参数出发。
+ * 吸不到时返回 `null`，含义是"从这个起点下降不到"，不是"这个结构没有融合点"。
+ */
+export function snapToFusion(
+  base: PaperBallDocument,
+  structure: FormStructure,
+  start: FormCoords,
+  options: SnapOptions = {},
+): SnapResult | null {
+  const rounds = options.rounds ?? 14;
+  const tolerance = options.toleranceRatio ?? 2e-3;
+  const carrier = buildCarrier(base.carrier.family, base.carrier.circumradiusMm);
+
+  let evaluated = 0;
+  const probe = (coords: FormCoords): number => {
+    evaluated += 1;
+    const doc = formDocument(base, structure, coords, 5, [0]);
+    const { instances } = buildPlacements(doc, carrier);
+    // 实例数不对就不是这个结构了（轨道散了 / 层重合），当作无穷差
+    if (instances.length !== structure.anchorCount * stackCount(coords)) return Infinity;
+    return nearestCoincidence(instances).residualRatio;
+  };
+
+  let best = start;
+  let bestValue = probe(start);
+  let stepPhase = options.phaseStepDeg ?? structure.phasePeriodDeg / 12;
+  let stepSize = options.sizeStep ?? 0.04;
+  let stepDist = options.distanceStep ?? 0.04;
+
+  for (let round = 0; round < rounds && bestValue > tolerance; round++) {
+    if (options.shouldCancel?.()) break;
+    const neighbours: FormCoords[] = [
+      { ...best, phaseDeg: best.phaseDeg + stepPhase },
+      { ...best, phaseDeg: best.phaseDeg - stepPhase },
+      { ...best, sizeFactor: best.sizeFactor + stepSize },
+      { ...best, sizeFactor: best.sizeFactor - stepSize },
+      { ...best, distanceFactor: best.distanceFactor + stepDist },
+      { ...best, distanceFactor: Math.max(0, best.distanceFactor - stepDist) },
+    ];
+    let improved = false;
+    for (const coords of neighbours) {
+      const value = probe(coords);
+      if (value < bestValue) { best = coords; bestValue = value; improved = true; }
+    }
+    // 一轮下来没有任何方向变好才减步长：走得动就别缩，
+    // 每轮都缩会让下降在离目标还远的时候把步长耗光
+    if (!improved) { stepPhase /= 2; stepSize /= 2; stepDist /= 2; }
+  }
+  if (!(bestValue <= tolerance)) return null;
+
+  const doc = formDocument(base, structure, best, 5);
+  const report = fuseInstances(buildPlacements(doc, carrier).instances);
+  return {
+    coords: best,
+    residualRatio: bestValue,
+    componentCount: report.components.length,
+    mergedSegmentCount: report.mergedSegmentCount,
+    evaluated,
+  };
+}
+
 export function searchStack(
   base: PaperBallDocument,
   structure: FormStructure,
@@ -692,26 +973,28 @@ export function formDocument(
   anchorFilter: readonly number[] = [],
 ): PaperBallDocument {
   const baseUnit = base.units[0];
-  if (!baseUnit || baseUnit.family !== 'strip-frame' || baseUnit.path.kind !== 'regular-polygon') {
+  if (!baseUnit || baseUnit.family !== 'strip-frame') {
     throw new Error(
-      '形状搜索需要一份正多边形 strip-frame 单元作为模板：'
-      + '骨架单元的结构由单元自身决定，一般多边形的形状本身不是可穷举的离散坐标',
+      '形状搜索需要一份 strip-frame 单元作为模板：骨架单元的结构由单元自身决定，'
+      + '不在 (锚点域, 形态, 边数) 这条离散枚举里',
     );
   }
   const R = base.carrier.circumradiusMm;
   const carrier = buildCarrier(base.carrier.family, R);
   const anchorR = anchorRadiusMm(carrier, structure.anchorDomain);
   const circumradiusMm = coords.sizeFactor * R;
-  // 量化到 0.1 mm：与 bounded.ts 一样，文档里不留一串没有意义的小数。
-  // L2 与 L3 用的是同一个 formDocument，所以量化对搜索与标定是一致的，
-  // 而细化步长（毫米量级）远大于量化步长，不会把坐标下降卡在平台上。
-  const edgeLengthMm = quantize(2 * circumradiusMm * Math.sin(Math.PI / structure.sides), 0.1);
+  // 形状按外接半径造，再把**标称边长**量化到 0.1 mm 后整体缩回去。
+  // 量化理由与 bounded.ts 一样：文档里不留一串没有意义的小数，而它是模板与 BOM
+  // 直接读的材料尺寸。细化步长（毫米量级）远大于量化步长，不会把坐标下降卡在平台上。
+  // 一般多边形没有「边长 = f(外接半径)」的闭式，所以走 scaleFrameToEdgeLength 而不是硬算。
+  const raw = framePathFor(structure, circumradiusMm, clampShape(structure, coords.shapeParam));
+  const path = scaleFrameToEdgeLength(raw, quantize(nominalEdgeLengthMm(raw), 0.1));
 
   const unit: StripFrameUnit = {
     ...baseUnit,
     id: 'unit_form',
-    label: `正${structure.sides}边形纸带框`,
-    path: { kind: 'regular-polygon', sides: structure.sides, edgeLengthMm },
+    label: labelOfStructure(structure, coords),
+    path,
     strip: { ...baseUnit.strip, widthMm },
   };
   // 一摞同心层：k = 1 时下面这个数组只有一项，与堆叠出现之前逐字相同
@@ -914,7 +1197,11 @@ export function structureSignature(
     `x=${histText}`,
     `lk=${metrics.linkingSpectrum}`,
     `orbit=${structure.anchorDomain}/${structure.folded ? 'folded' : 'full'}`,
+    // 形态与旋转对称阶都进签名：3 尖角多边形与正 3 边形都是 `p=3`、阶也都是 3，
+    // 不写形态的话它们会被当成同一个结构去重掉
+    `frame=${structure.frame}`,
     `p=${structure.sides}`,
+    `m=${structure.rotationalOrder}`,
   ].join('|');
 }
 
