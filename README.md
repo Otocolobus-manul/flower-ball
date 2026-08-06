@@ -12,7 +12,7 @@
 ```bash
 npm install
 npm run dev        # http://localhost:5173
-npm test           # 190 个性质测试与金标准快照
+npm test           # 203 个性质测试与金标准快照
 npm run build      # 类型检查 + 生产构建
 ```
 
@@ -110,7 +110,9 @@ FIT 的间距比从 0 变成 0.0738，落在该族的第一档——它一直是
 7. [形状空间](docs/06-form-space.md)：花球还能长成什么样——形状的坐标、轨道折叠的相容律、
    互锁与可制作尺度判据、实测形状目录、多族组合、同心层堆叠、分量融合（§13），
    以及形状枚举/搜索算法。
-8. [第三方依赖清单](THIRD_PARTY_NOTICES.md)：依赖、许可证与仍待决定的项目许可证。
+8. [参数配置目录](docs/07-parameter-catalogue.md)：已验证能成立的每个形状的完整参数、UI 输入换算、
+   实测指标，以及确定不成立的负面目录。数字由 `catalogue.test.ts` 固化。
+9. [第三方依赖清单](THIRD_PARTY_NOTICES.md)：依赖、许可证与仍待决定的项目许可证。
 
 ## 已锁定的产品决策
 
