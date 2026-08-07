@@ -14,6 +14,11 @@ export interface JointRecipe {
    * 端头折片与纸带轴的夹角。纸带端头做一次 180° 镜面平折，
    * 方向转过 2γ；要让折片贴到夹角为 `vertexAngle` 的相邻棱上，
    * 需要转过外角 `π − vertexAngle`，因此 γ = (π − vertexAngle) / 2。
+   *
+   * 注意这里**不**套用拐角反折那条 `γ = atan(tan(θ/2)/sin(φ/2))`
+   * （见 `stripTemplate.ts` 的 `creaseAngleRad`）：那条式子是「纸带在自身平面内转向」
+   * 推出来的，而折片是折向 V 口一侧塞进相邻纸带的槽里，转向不在纸带平面内。
+   * 折片的正确折线角要另做推导，属于 `caveats` 里那条「需要实物验证」。
    */
   tabCreaseAngleRad(vertexEdgeAngleRad: number): number;
   /** 折片长度下限：太短抓不住相邻纸带的 V 形槽 */

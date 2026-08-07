@@ -255,6 +255,7 @@ describe('尖角比落在「凹角拉直」上：报「这个拐角不存在」�
       segmentLengthsMm: Array.from({ length: 6 }, () => 60),
       // 凹角为 0、尖角为 2π/3：拉直比上的尖角三角形
       turnAnglesRad: [0, (2 * Math.PI) / 3, 0, (2 * Math.PI) / 3, 0, (2 * Math.PI) / 3],
+      vFoldAngleRad: Math.PI,
       widthMm: 5,
       glueTabMm: 15,
       foldAllowanceMm: 0,
@@ -273,6 +274,7 @@ describe('尖角比落在「凹角拉直」上：报「这个拐角不存在」�
     const layout = buildStripLayout({
       segmentLengthsMm: Array.from({ length: 6 }, () => 20),
       turnAnglesRad: [-0.1918, 2.2862, -0.1918, 2.2862, -0.1918, 2.2862],
+      vFoldAngleRad: Math.PI,
       widthMm: 5,
       glueTabMm: 15,
       foldAllowanceMm: 0,

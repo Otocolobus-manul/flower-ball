@@ -18,7 +18,11 @@
  *    平纸带（φ = 180°）的退化情形正好是 `半宽 × sin(二面角)`，也就是旧实现里必须用扭转抵消的那一项。
  * 2. 折向沿纸带是**分段常量**：`per-crossing` 下同一条纸带在相邻交叉处可能需要相反的折向，
  *    翻转发生在两处交叉之间的中点；`outward` 下整条纸带只有一个折向，没有翻转点。
- * 3. 平折拐角处纸带也必须摊平（镜面平折要把整幅宽度压平），所以拐角同样是「摊平点」。
+ * 3. **拐角不摊平**：拐角是折好的 V 槽上的一次反折（reverse fold），
+ *    折痕落在角平分面里，V 槽在拐角两侧完整保留，二面角处处等于目标角。
+ *    早期版本在拐角处把二面角拉回 180°，纸带因此在拐角前后几毫米内张成平带
+ *    （横向半宽 w/2·sin(φ/2) → w/2，再乘斜接放大），预览里就是拐角上鼓出来的那一块。
+ *    反折要求的折线角不是外角的一半，见 `fabrication/stripTemplate.ts` 的 `creaseAngleRad`。
  *
  * 与位移一样，模板仍是平面展开图；但 V 折不是预览特效——中心折线会画进模板，
  * 折向（与 `per-crossing` 下的翻转位置）写进装配步骤。
@@ -27,20 +31,20 @@ import type { Crossing, InstancePath } from './crossings.ts';
 import type { ParitySolution } from './parity.ts';
 import { add, cross, dot, normalize, scale, smoothstep, type Vec3 } from './math.ts';
 
-/** 摊平（φ = 180°）的二面角 */
-export const FLAT_ANGLE_RAD = Math.PI;
-/** 摊平过渡区的标称半宽（mm）。纸不可能在零长度内从 V 变平。 */
-export const FLAT_HALF_WINDOW_MM = 2.5;
+/** crimp 过渡区的标称半宽（mm）。纸不可能在零长度内把折槽翻到另一侧。 */
+export const CRIMP_HALF_WINDOW_MM = 2.5;
 /** 折向翻转两侧的可用弧长下限（mm）。低于它认为翻转折不出来。 */
 export const MIN_FLIP_ROOM_MM = 3;
 
 export type FoldSign = 1 | -1;
 
-/** 摊平点：拐角（平折）与折向翻转点 */
-export interface FlatPoint {
+/**
+ * 折向翻转点（crimp）。拐角**不在**此列——拐角是反折，V 槽穿过去不变，
+ * 见文件头第 3 条。
+ */
+export interface CrimpPoint {
   readonly atMm: number;
   readonly halfWindowMm: number;
-  readonly kind: 'corner' | 'flip';
 }
 
 export interface InstanceFold {
@@ -53,7 +57,7 @@ export interface InstanceFold {
   readonly startSign: FoldSign;
   /** 折向翻转的弧长位置，升序；数量必为偶数（闭环） */
   readonly flipsAtMm: readonly number[];
-  readonly flatPoints: readonly FlatPoint[];
+  readonly crimpPoints: readonly CrimpPoint[];
 }
 
 export interface FoldFlipConflict {
@@ -85,7 +89,8 @@ export function foldSectionSize(angleRad: number, halfWidthMm: number): {
 /**
  * 弧长 s 处的折叠状态。
  *
- * - `angleRad` 只在**拐角**处回到 180°：镜面平折要把整幅宽度压平，纸带在那里确实是平的。
+ * - `angleRad` 处处等于目标二面角：拐角是反折，V 槽穿过拐角不变（见文件头第 3 条）。
+ *   保留这个字段而不直接读 `targetAngleRad`，是因为截面生成只认状态、不认成因。
  * - `depthScale ∈ [-1, 1]` 表示折槽的有符号深度倍率。折向翻转不是「摊平再折回」，
  *   而是一个 crimp：两侧的 V 相同角度、开口相反，中间那一小段纸被折回自身，
  *   横向轮廓仍在 ±lateral 之内。所以翻转处让深度过零，而**不**让二面角回到 180°。
@@ -144,23 +149,10 @@ export function foldSignAt(fold: InstanceFold, s: number): FoldSign {
   return (flips % 2 === 0 ? fold.startSign : -fold.startSign) as FoldSign;
 }
 
-/** 弧长 s 处的二面角：拐角处摊平到 180°，离开过渡区后回到目标角 */
-export function foldAngleAt(fold: InstanceFold, s: number): number {
-  let weight = 1;
-  for (const p of fold.flatPoints) {
-    if (p.kind !== 'corner') continue;
-    const d = cyclicDistance(s, p.atMm, fold.totalLengthMm);
-    if (d >= p.halfWindowMm) continue;
-    weight = Math.min(weight, smoothstep(0, p.halfWindowMm, d));
-  }
-  return FLAT_ANGLE_RAD - (FLAT_ANGLE_RAD - fold.targetAngleRad) * weight;
-}
-
 /** 弧长 s 处的有符号深度倍率：翻转点处过零，其余为 ±1 */
 export function foldDepthScaleAt(fold: InstanceFold, s: number): number {
   let weight = 1;
-  for (const p of fold.flatPoints) {
-    if (p.kind !== 'flip') continue;
+  for (const p of fold.crimpPoints) {
     const d = cyclicDistance(s, p.atMm, fold.totalLengthMm);
     if (d >= p.halfWindowMm) continue;
     weight = Math.min(weight, smoothstep(0, p.halfWindowMm, d));
@@ -169,7 +161,7 @@ export function foldDepthScaleAt(fold: InstanceFold, s: number): number {
 }
 
 export function foldStateAt(fold: InstanceFold, s: number): FoldState {
-  return { angleRad: foldAngleAt(fold, s), depthScale: foldDepthScaleAt(fold, s) };
+  return { angleRad: fold.targetAngleRad, depthScale: foldDepthScaleAt(fold, s) };
 }
 
 interface FoldRequest {
@@ -240,17 +232,13 @@ export function resolveFoldOrientation(
 
   for (const path of paths) {
     const total = path.totalLengthMm;
-    // 开口路径的 s = 0 是自由端而不是拐角：那里没有平折，不该摊平
-    const corners = path.segments
-      .filter((_, i) => path.closed || i > 0)
-      .map((seg) => seg.s0);
     const fixedSign = fixedSignOf(path.instanceIndex);
     const list = fixedSign !== null
       ? []
       : [...(requests.get(path.instanceIndex) ?? [])].sort((a, b) => a.atMm - b.atMm);
 
     const flipsAtMm: number[] = [];
-    const flatPoints: FlatPoint[] = [];
+    const crimpPoints: CrimpPoint[] = [];
     let startSign: FoldSign = fixedSign ?? 1;
 
     if (list.length > 0) {
@@ -270,10 +258,9 @@ export function resolveFoldOrientation(
             crossingKeys: [cur.crossingKey, next.crossingKey],
           });
         }
-        flatPoints.push({
+        crimpPoints.push({
           atMm: at,
-          halfWindowMm: Math.max(0.5, Math.min(FLAT_HALF_WINDOW_MM, room * 0.6)),
-          kind: 'flip',
+          halfWindowMm: Math.max(0.5, Math.min(CRIMP_HALF_WINDOW_MM, room * 0.6)),
         });
       }
       flipsAtMm.sort((a, b) => a - b);
@@ -283,19 +270,7 @@ export function resolveFoldOrientation(
       startSign = (passed % 2 === 0 ? first.sign : -first.sign) as FoldSign;
     }
 
-    // 拐角同样摊平：镜面平折要把整幅宽度压平
-    for (const at of corners) {
-      const nearest = list.reduce(
-        (best, r) => Math.min(best, cyclicDistance(at, r.atMm, total)),
-        Infinity,
-      );
-      flatPoints.push({
-        atMm: at,
-        halfWindowMm: Math.max(0.5, Math.min(FLAT_HALF_WINDOW_MM, nearest * 0.6)),
-        kind: 'corner',
-      });
-    }
-
+    // 拐角不进这张表：反折保留 V 槽，二面角在拐角处不变（见文件头第 3 条）
     flipCount += flipsAtMm.length;
     byInstance.set(path.instanceIndex, {
       instanceIndex: path.instanceIndex,
@@ -304,7 +279,7 @@ export function resolveFoldOrientation(
       halfWidthMm: halfWidthOf(path.instanceIndex),
       startSign,
       flipsAtMm,
-      flatPoints,
+      crimpPoints,
     });
   }
 

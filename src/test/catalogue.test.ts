@@ -154,7 +154,7 @@ describe('§3 逐个形状：文档里的每一个数', () => {
     expect(r.coords[0].d).toBeCloseTo(0.9750, 4);
     expect([r.instances, r.components, r.crossings]).toEqual([20, 20, 90]);
     expect(r.gapRatio).toBeCloseTo(0.1502, 4);
-    expect(r.foldMarginMm).toBeCloseTo(1.72, 2);
+    expect(r.foldMarginMm).toBeCloseTo(1.79, 2);
     expect(r.linking).toBe('0:160,1:30');
     expect(r.allLinked).toBe(true);
     expect(r.errorCodes).toEqual([]);

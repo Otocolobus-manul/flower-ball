@@ -46,7 +46,7 @@ unit=poly6/rot3 L=33.4mm w=5.5mm
 instances=20 crossings=90 triangles=33120
 parityConflicts=0 components=90
 minNonDesignClearance=Infinitymm
-minCrossingClearance=1.72mm
+minCrossingClearance=1.79mm
 maxDisplacement=0.00mm
 vFold=90° depth=1.94mm flips=0 maxSeparation=3.40mm
 level=fabrication-candidate errors=0

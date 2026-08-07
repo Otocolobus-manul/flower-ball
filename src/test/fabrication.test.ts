@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { createDefaultDocument, documentFromJson, documentToJson } from '../domain/document.ts';
 import { buildModel } from '../kernel/build.ts';
 import { buildFabricationPlan } from '../fabrication/plan.ts';
-import { buildStripLayout, creaseEndpoints } from '../fabrication/stripTemplate.ts';
+import { buildStripLayout, creaseAngleRad, creaseEndpoints } from '../fabrication/stripTemplate.ts';
 import { pageToSvg } from '../fabrication/svg.ts';
 import { planToPdf } from '../fabrication/pdf.ts';
 import { PAPER_SIZES } from '../fabrication/types.ts';
@@ -17,6 +17,7 @@ describe('纸带展开', () => {
     const layout = buildStripLayout({
       segmentLengthsMm: [50, 50, 50, 50, 50],
       turnAnglesRad: new Array(5).fill((2 * Math.PI) / 5),
+      vFoldAngleRad: Math.PI,
       widthMm: 8,
       glueTabMm: 15,
       foldAllowanceMm: 0.2,
@@ -28,10 +29,11 @@ describe('纸带展开', () => {
     expect(layout.pieces).toHaveLength(1);
   });
 
-  it('折线角是外角的一半，且左右交替（镜面平折会把纸带翻面）', () => {
+  it('摊平的平纸带（φ=180°）退回经典折法：折线角是外角的一半，且左右交替', () => {
     const layout = buildStripLayout({
       segmentLengthsMm: [40, 40, 40, 40],
       turnAnglesRad: new Array(4).fill(Math.PI / 2),
+      vFoldAngleRad: Math.PI,
       widthMm: 10,
       glueTabMm: 10,
       foldAllowanceMm: 0,
@@ -46,10 +48,46 @@ describe('纸带展开', () => {
     expect(to[0] - from[0]).toBeCloseTo(10, 9);
   });
 
+  it('折好 V 槽再反折：折线比 θ/2 更陡，轴向跨度随之变小（05-implementation §2.2）', () => {
+    const turn = (2 * Math.PI) / 5; // 正五边形外角 72°
+    const phi = Math.PI / 2; // 默认 V 折二面角 90°
+    // γ = atan(tan(θ/2) / sin(φ/2))：36° → 45.8°
+    expect(creaseAngleRad(turn, phi)).toBeCloseTo(
+      Math.atan(Math.tan(turn / 2) / Math.sin(phi / 2)),
+      12,
+    );
+    expect((creaseAngleRad(turn, phi) * 180) / Math.PI).toBeCloseTo(45.78, 2);
+    // φ = 180° 是唯一退回 θ/2 的情形；φ → 0 时折线垂直于纸带轴
+    expect(creaseAngleRad(turn, Math.PI)).toBeCloseTo(turn / 2, 12);
+    expect(creaseAngleRad(turn, 0)).toBeCloseTo(Math.PI / 2, 12);
+    // 凹角（尖角多边形）反号，符号不能被公式吃掉
+    expect(creaseAngleRad(-turn, phi)).toBeCloseTo(-creaseAngleRad(turn, phi), 12);
+
+    // 更陡 ⇒ 折线在纸带内占用的轴向跨度 (w/2)/tan γ 更小，相交判据随之放宽
+    const common = {
+      segmentLengthsMm: new Array(5).fill(51.5),
+      turnAnglesRad: new Array(5).fill(turn),
+      widthMm: 5.5,
+      glueTabMm: 15,
+      foldAllowanceMm: 0,
+      spliceTabMm: 15,
+      maxPieceLengthMm: 277,
+    };
+    const spanOf = (vFoldAngleRad: number): number => {
+      const c = buildStripLayout({ ...common, vFoldAngleRad }).creases[0];
+      const { from, to } = creaseEndpoints(c, 0, common.widthMm);
+      return Math.abs(to[0] - from[0]);
+    };
+    expect(spanOf(Math.PI)).toBeCloseTo(2 * (2.75 / Math.tan(turn / 2)), 6);
+    expect(spanOf(phi)).toBeLessThan(spanOf(Math.PI));
+    expect(spanOf(phi)).toBeCloseTo(5.35, 2);
+  });
+
   it('中心 V 折线贯穿全长，山谷在每个拐角处交替（平折会把纸带翻面）', () => {
     const layout = buildStripLayout({
       segmentLengthsMm: [40, 40, 40, 40],
       turnAnglesRad: new Array(4).fill(Math.PI / 2),
+      vFoldAngleRad: Math.PI,
       widthMm: 10,
       glueTabMm: 10,
       foldAllowanceMm: 0,
@@ -78,6 +116,7 @@ describe('纸带展开', () => {
     const layout = buildStripLayout({
       segmentLengthsMm: [30, 30, 30],
       turnAnglesRad: new Array(3).fill((2 * Math.PI) / 3),
+      vFoldAngleRad: Math.PI,
       widthMm: 8,
       glueTabMm: 10,
       foldAllowanceMm: 0,
@@ -92,6 +131,7 @@ describe('纸带展开', () => {
     const layout = buildStripLayout({
       segmentLengthsMm: new Array(10).fill(16),
       turnAnglesRad: new Array(10).fill((2 * Math.PI) / 10),
+      vFoldAngleRad: Math.PI,
       widthMm: 12,
       glueTabMm: 15,
       foldAllowanceMm: 0,
@@ -106,6 +146,7 @@ describe('纸带展开', () => {
     const layout = buildStripLayout({
       segmentLengthsMm: new Array(10).fill(40),
       turnAnglesRad: new Array(10).fill((2 * Math.PI) / 10),
+      vFoldAngleRad: Math.PI,
       widthMm: 8,
       glueTabMm: 15,
       foldAllowanceMm: 0,
@@ -119,6 +160,7 @@ describe('纸带展开', () => {
     const layout = buildStripLayout({
       segmentLengthsMm: new Array(5).fill(120),
       turnAnglesRad: new Array(5).fill((2 * Math.PI) / 5),
+      vFoldAngleRad: Math.PI,
       widthMm: 8,
       glueTabMm: 15,
       foldAllowanceMm: 0,

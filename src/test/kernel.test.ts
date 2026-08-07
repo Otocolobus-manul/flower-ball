@@ -8,7 +8,7 @@ import { buildRibbonOutline, parallelTransport } from '../kernel/ribbon.ts';
 import { buildUnitGeometry, regularPolygonCircumradius } from '../kernel/stripFrame.ts';
 import { buildPlacements } from '../kernel/placement.ts';
 import { buildModel } from '../kernel/build.ts';
-import { FLAT_HALF_WINDOW_MM, foldSectionSize } from '../kernel/vfold.ts';
+import { CRIMP_HALF_WINDOW_MM, foldSectionSize } from '../kernel/vfold.ts';
 import { createDefaultDocument } from '../domain/document.ts';
 import { distance, dot, length, sub, type Vec3 } from '../kernel/math.ts';
 
@@ -128,7 +128,7 @@ describe('纸带 sweep', () => {
     expect(depthMm).toBeCloseTo(4 * Math.cos(Math.PI / 4), 9);
   });
 
-  it('模型里的纸带只在拐角处摊平、只在折向翻转处过零，其余弧长保持目标 V 折', () => {
+  it('模型里的纸带二面角处处等于目标角（拐角是反折，不摊平），只在折向翻转处槽深过零', () => {
     const base = createDefaultDocument();
     // 翻转点只存在于 per-crossing 折向；默认的 outward 折向整条纸带同向
     const doc = {
@@ -145,32 +145,25 @@ describe('纸带 sweep', () => {
     const target = (doc.units[0].strip.vFold.angleDeg * Math.PI) / 180;
     const half = doc.units[0].strip.widthMm / 2;
     const fullDepth = foldSectionSize(target, half).depthMm;
-    let flattened = 0;
     let crimped = 0;
     model.outlines.forEach((outline, i) => {
       const fold = model.fold.byInstance.get(i)!;
       const total = model.nominalPaths[i].totalLengthMm;
-      const near = (kind: 'corner' | 'flip', s: number): boolean => fold.flatPoints.some((p) => {
-        if (p.kind !== kind) return false;
+      const nearCrimp = (s: number): boolean => fold.crimpPoints.some((p) => {
         const d = Math.abs(s - p.atMm);
-        return Math.min(d, total - d) < FLAT_HALF_WINDOW_MM;
+        return Math.min(d, total - d) < CRIMP_HALF_WINDOW_MM;
       });
       for (const st of outline.stations) {
         const depth = Math.abs(dot(sub(st.left, st.center), st.bisector));
-        if (near('corner', st.s)) {
-          if (st.foldAngleRad > target + 1e-9) flattened += 1;
-          continue;
-        }
-        // 拐角以外二面角恒为目标值；翻转窗口内只有深度过零
+        // 二面角处处等于目标值——拐角也不例外：反折保留 V 槽
         expect(st.foldAngleRad).toBeCloseTo(target, 9);
-        if (near('flip', st.s)) {
+        if (nearCrimp(st.s)) {
           if (depth < fullDepth - 1e-9) crimped += 1;
         } else {
           expect(depth).toBeCloseTo(fullDepth, 6);
         }
       }
     });
-    expect(flattened).toBeGreaterThan(0);
     expect(crimped).toBeGreaterThan(0);
   });
 

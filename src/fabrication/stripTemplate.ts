@@ -1,14 +1,21 @@
 /**
  * 纸带模板展开（02-algorithms.md §10.2）。
  *
- * 闭合正多边形纸带用「镜面平折」制作：在与纸带轴成 θ/2 的斜线上做 180° 平折，
- * 纸带方向即转过外角 θ，整条纸带仍保持在同一平面内。
- * 因为每次平折都会把纸带翻面，模板中斜线角度与山谷折必须交替；
+ * 闭合多边形纸带的拐角是**反折**：纸带先沿中心线折成二面角 φ 的 V 形槽，
+ * 再在折好的槽上沿一条斜折线把方向翻过去。折痕落在角平分面 M 里，
+ * 出去那一段是进来那一段关于 M 的镜像——所以 V 槽穿过拐角完整保留，
+ * 纸带方向转过外角 θ，整条纸带仍在同一平面内（3D 侧见 `src/kernel/vfold.ts`）。
+ *
+ * 折线角不是外角的一半。把 M 与两翼求交再展平，得到的是一条直线，
+ * 与纸带轴的夹角是 `γ = atan(tan(θ/2) / sin(φ/2))`（见 `creaseAngleRad`）。
+ * 只有摊平的平纸带（φ = 180°）才退回经典的 `γ = θ/2`。
+ *
+ * 镜像是反向的，所以每个拐角仍然把纸带翻面：模板中斜线角度与山谷折必须交替；
  * 折数为奇数时首尾异面，这一点会作为提示写进步骤，不做静默处理。
  *
- * 除了拐角的斜折线，纸带还有一条贯穿全长的**中心折线**：纸带折成 V 形截面，
- * 交叉处靠折向让开对方（见 `src/kernel/vfold.ts`）。这条折线在纸上是一条直线，
- * 但每次平折都会翻面，所以画在模板上的山/谷标记逐段交替。
+ * 除了拐角的斜折线，纸带还有一条贯穿全长的**中心折线**（V 折的脊）：
+ * 交叉处靠折向让开对方。这条折线在纸上是一条直线，
+ * 但每次反折都会翻面，所以画在模板上的山/谷标记逐段交替。
  * 具体折向（V 口朝内还是朝外）是逐实例的装配信息，写在装配步骤里，模板保持通用。
  */
 
@@ -35,7 +42,7 @@ export interface StripPiece {
   readonly glueTailMm: number;
 }
 
-/** 中心折线的一段。山/谷在每个拐角处交替，因为平折会把纸带翻面。 */
+/** 中心折线的一段。山/谷在每个拐角处交替，因为拐角反折会把纸带翻面。 */
 export interface SpineSpan {
   readonly fromMm: number;
   readonly toMm: number;
@@ -46,10 +53,15 @@ export interface StripLayoutInput {
   readonly segmentLengthsMm: readonly number[];
   /**
    * 每个拐角的外角，**带符号**（以纸面法向为基准，由 `plan.ts` 逐角算出）。
-   * 凸多边形处处同号；尖角多边形的凹角是反号的，它与「平折翻面」带来的
+   * 凸多边形处处同号；尖角多边形的凹角是反号的，它与「反折翻面」带来的
    * 交替号相乘，最终折线朝同一边倾斜——这正是尖角折得出来的原因。
    */
   readonly turnAnglesRad: readonly number[];
+  /**
+   * 中心 V 折的目标二面角（弧度）。折线角由它和外角一起决定（见 `creaseAngleRad`）；
+   * 传 `Math.PI`（摊平的平纸带）就退回经典的 `γ = θ/2`。
+   */
+  readonly vFoldAngleRad: number;
   readonly widthMm: number;
   readonly glueTabMm: number;
   readonly foldAllowanceMm: number;
@@ -87,9 +99,30 @@ export interface StripLayout {
   readonly endsOnOppositeFace: boolean;
 }
 
+/**
+ * 反折的折线与纸带轴的夹角。
+ *
+ * 推导：设脊线沿 d₁、两翼开口朝 +z、二面角 φ，拐角把方向转到 d₂（外角 θ）。
+ * 出去那一段是进来那一段关于角平分面 M 的镜像，M 的法向 `m = (sin(θ/2), -cos(θ/2), 0)`
+ * 落在纸带所在平面里。折痕 = M ∩ 两翼：在第 i 翼上取 `p = a·d₁ + b·wᵢ`，
+ * 由 `⟨p, m⟩ = 0` 得 `b/a = tan(θ/2) / sin(φ/2)`，两翼同号——展平后是**一条直线**。
+ *
+ * φ = 180°（摊平的平纸带）时退回 `γ = θ/2`，也就是经典镜面平折。
+ * φ → 0（纸带完全压合）时 `γ → 90°`：折线垂直于纸带轴。
+ * 符号跟随外角的符号，凹角（尖角多边形）因此仍然反号。
+ */
+export function creaseAngleRad(turnRad: number, vFoldAngleRad: number): number {
+  const sinHalfFold = Math.sin(vFoldAngleRad / 2);
+  if (sinHalfFold <= 1e-9) return Math.sign(turnRad) * (Math.PI / 2);
+  return Math.atan2(Math.tan(turnRad / 2), sinHalfFold);
+}
+
 export function buildStripLayout(input: StripLayoutInput): StripLayout {
   if (input.closed === false) return buildOpenStripLayout(input);
-  const { segmentLengthsMm: seg, turnAnglesRad: turns, widthMm, glueTabMm, foldAllowanceMm } = input;
+  const {
+    segmentLengthsMm: seg, turnAnglesRad: turns, vFoldAngleRad,
+    widthMm, glueTabMm, foldAllowanceMm,
+  } = input;
   if (seg.length !== turns.length) throw new Error('段长与拐角数不一致');
   const warnings: string[] = [];
 
@@ -97,12 +130,12 @@ export function buildStripLayout(input: StripLayoutInput): StripLayout {
   const creases: StripCrease[] = [];
   let pos = seg[0] / 2;
   for (let k = 0; k < turns.length; k++) {
-    // 交替号来自「每次平折都把纸带翻面」；折角本身的符号来自拐角是凸还是凹。
+    // 交替号来自「每次反折都把纸带翻面」；折角本身的符号来自拐角是凸还是凹。
     // 两者相乘才是折线在纸上的倾向：凸多边形得到交替倾斜，尖角多边形得到同向倾斜。
     const sign = k % 2 === 0 ? 1 : -1;
     creases.push({
       atMm: pos,
-      angleRad: sign * (turns[k] / 2),
+      angleRad: sign * creaseAngleRad(turns[k], vFoldAngleRad),
       mountain: k % 2 === 0,
       cornerIndex: k,
     });
@@ -174,7 +207,8 @@ export function buildStripLayout(input: StripLayoutInput): StripLayout {
  */
 function buildOpenStripLayout(input: StripLayoutInput): StripLayout {
   const {
-    segmentLengthsMm: seg, turnAnglesRad: turns, widthMm, foldAllowanceMm, endTab,
+    segmentLengthsMm: seg, turnAnglesRad: turns, vFoldAngleRad,
+    widthMm, foldAllowanceMm, endTab,
   } = input;
   if (seg.length === 0) throw new Error('开口纸带至少要有一段');
   if (turns.length !== seg.length - 1) throw new Error('开口纸带的拐角数必须比段数少一个');
@@ -189,7 +223,7 @@ function buildOpenStripLayout(input: StripLayoutInput): StripLayout {
     pos += seg[k] + foldAllowanceMm;
     creases.push({
       atMm: pos,
-      angleRad: (k % 2 === 0 ? 1 : -1) * (turns[k] / 2),
+      angleRad: (k % 2 === 0 ? 1 : -1) * creaseAngleRad(turns[k], vFoldAngleRad),
       mountain: k % 2 === 0,
       cornerIndex: k,
     });
@@ -224,7 +258,7 @@ function buildOpenStripLayout(input: StripLayoutInput): StripLayout {
   const spine: SpineSpan[] = [];
   let spineFrom = 0;
   let mountain = true;
-  // 只有镜面平折（拐角）会翻面；端头折片是把纸折向自身，不改变正反面
+  // 只有拐角反折会翻面；端头折片是把纸折向自身，不改变正反面
   for (const crease of creases) {
     if (crease.cornerIndex < 0) continue;
     if (crease.atMm > spineFrom) spine.push({ fromMm: spineFrom, toMm: crease.atMm, mountain });

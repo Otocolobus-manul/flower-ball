@@ -12,7 +12,7 @@ import type { UnitInstance } from '../kernel/placement.ts';
 import { countBySeverity, type Diagnostic } from '../kernel/diagnostics.ts';
 import { familyAssemblyOrder } from '../kernel/compound.ts';
 import { hashSeed } from '../domain/rng.ts';
-import { cross, distance, dot, normalize, scale as vscale, sub, type Vec3 } from '../kernel/math.ts';
+import { DEG, cross, distance, dot, normalize, scale as vscale, sub, type Vec3 } from '../kernel/math.ts';
 import {
   buildStripLayout, creaseEndpoints, type StripLayout, type StripPiece,
 } from './stripTemplate.ts';
@@ -345,6 +345,8 @@ function buildTemplates(
     const layout = buildStripLayout({
       segmentLengthsMm: recipe.segmentLengthsMm,
       turnAnglesRad: recipe.turnAnglesRad,
+      // 拐角是折好的 V 槽上的反折，折线角随 φ 变（stripTemplate.ts 的 creaseAngleRad）
+      vFoldAngleRad: recipe.unit.strip.vFold.angleDeg * DEG,
       widthMm: width,
       glueTabMm: doc.fabrication.glueTabLengthMm,
       foldAllowanceMm: doc.fabrication.foldAllowanceMm,
@@ -537,18 +539,23 @@ function buildAssemblySteps(
     title: '裁切与预折',
     detail: [
       `按 1:1 模板裁切全部 ${bom.reduce((n, b) => n + b.quantity, 0)} 条纸带（另备 ${bom.reduce((n, b) => n + b.spareQuantity, 0)} 条）。`,
+      `先沿贯穿全长的中心折线把纸带折成 V 形截面（两翼夹角约 ${foldAngleDeg.toFixed(0)}°）——`
+      + '交叉处就是靠这个折向让开对方的，纸带摊平就一定会互相穿插。',
       skeletal
         ? '每条纸带是直的：只需在两端沿斜折线折出折片（180° 平折），中间不拐弯。'
-        : '沿斜折线预折：实线为山折、虚线为谷折，每处都是 180° 平折，折后纸带方向转过一个外角。',
-      `沿贯穿全长的中心折线把纸带折成 V 形截面（两翼夹角约 ${foldAngleDeg.toFixed(0)}°）——`
-      + '交叉处就是靠这个折向让开对方的，纸带摊平就一定会互相穿插。',
+        : '顺序不能反——中心折线要先折：拐角是折好的 V 槽上的反折，模板上的斜折线角度就是按这个折法算的'
+          + '（不是外角的一半）。摊平的纸带按这些斜线折出来的角度是错的。',
+      skeletal
+        ? ''
+        : '再沿斜折线做拐角反折：实线为山折、虚线为谷折，把 V 槽整体翻个方向，'
+          + '纸带方向转过一个外角，V 槽在拐角两侧保持不变（不要在拐角处把纸带压平）。',
       allOutward
         ? '所有纸带折向一致：山脊朝球外、V 口朝球心，整条不翻转。'
-        : '中心折线的山/谷在每个拐角处交替（平折会把纸带翻面）；实际朝内还是朝外按各单元的放置步骤。',
+        : '中心折线的山/谷在每个拐角处交替（反折会把纸带翻面）；实际朝内还是朝外按各单元的放置步骤。',
       skeletal
         ? '折片先只折出折痕、不要压死——纸带要能穿过已完成的骨架，穿好后再锁顶点。'
         : '暂时不要粘合闭环——纸带必须保持展开才能穿过已完成的单元。',
-    ].join('\n'),
+    ].filter(Boolean).join('\n'),
     involvedInstanceIds: [],
     requiresInstanceIds: [],
     camera: cameraFor([0.6, 0.4, 1], radius),

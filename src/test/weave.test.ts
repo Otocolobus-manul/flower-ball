@@ -180,7 +180,8 @@ describe('默认 golden path 的交织', () => {
     expect(model.fold.flipCount).toBe(0);
     for (const fold of model.fold.byInstance.values()) {
       expect(fold.flipsAtMm).toHaveLength(0);
-      expect(fold.flatPoints.every((p) => p.kind === 'corner')).toBe(true);
+      // 拐角是反折，不进 crimp 表；不翻转 ⇒ 这条纸带一个 crimp 都没有
+      expect(fold.crimpPoints).toHaveLength(0);
     }
     // bisector 指向两翼一侧；山脊朝外即 bisector 朝球心
     for (const outline of model.outlines) {
