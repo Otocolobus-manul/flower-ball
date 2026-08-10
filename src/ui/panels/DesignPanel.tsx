@@ -7,7 +7,8 @@ import {
   activeLayer, activePlacement, applyDocument, selectInstance, selectLayer, selectPlacement, useAppState,
 } from '../store.ts';
 import type {
-  FramePath, Handedness, PaperBallDocument, PaperSize, PlacementProgram, SkeletonSolid, UnitProgram,
+  FramePath, Handedness, PaperBallDocument, PaperSize, PlacementProgram, SkeletalModuleUnit,
+  SkeletonSolid, UnitProgram,
 } from '../../domain/types.ts';
 import { SKELETON_SOLIDS, isSkeletonPath } from '../../domain/types.ts';
 import { newId } from '../../domain/document.ts';
@@ -16,11 +17,14 @@ import {
   ANCHOR_AXIS_ORDER, anchorsFor, compatibleSides, isOrbitFolded, type AnchorDomain,
 } from '../../kernel/anchors.ts';
 import {
-  frameRotationalOrder, nominalEdgeLengthMm, rhombusAcuteDeg, rhombusPath,
+  buildUnitGeometry, frameRotationalOrder, nominalEdgeLengthMm, rhombusAcuteDeg, rhombusPath,
   scaleFrameToEdgeLength, spikedPolygonParams, spikedPolygonPath, starPolygonParams,
   starPolygonPath, straightNotchSpikeRatio,
 } from '../../kernel/stripFrame.ts';
-import { skeletonEdgeCount, skeletonEdgePerCircumradius } from '../../kernel/skeleton.ts';
+import { scaleSkeletonPath, skeletonEdgeCount, skeletonEdgePerCircumradius } from '../../kernel/skeleton.ts';
+import {
+  foldPhasesDeg, prismAspect, prismCircumradiusMm, prismPath, prismShapeFrom, prismShapeOf,
+} from '../../kernel/prism.ts';
 
 /** 锚点域就是母体的一类对称轴（06-form-space.md §2） */
 const ANCHOR_DOMAIN_CHOICES: readonly { value: AnchorDomain; label: string }[] = [
@@ -40,13 +44,21 @@ const SKELETON_LABELS: Readonly<Record<SkeletonSolid, string>> = {
 };
 
 /**
- * 平面框的四种形态（06-form-space.md §10）。它们都落在同一个 `FramePath` 上
+ * 单元形态（06-form-space.md §10 / §14）。前四种都落在同一个 `FramePath` 上
  * ——正多边形是自己的类型，其余三种都是显式顶点的 `PolygonPath`，
  * 靠 `stripFrame.ts` 的反查函数认出来，文档里因此不必多存一个可能撒谎的标签。
+ *
+ * `prism` 是第五种，也是唯一一个不是平面框的：它是 `skeletal-module`，
+ * 由 `prism.ts` 的 `prismShapeOf` 反查。同一条规则——形态是从几何**认**出来的，
+ * 不是文档里存的一个标签。
  */
-type FrameShape = 'regular' | 'rhombus' | 'spiked' | 'star' | 'custom';
+export type UnitShape = 'regular' | 'rhombus' | 'spiked' | 'star' | 'prism' | 'custom';
 
-function frameShapeOf(path: FramePath): FrameShape {
+export function unitShapeOf(unit: UnitProgram): UnitShape {
+  if (unit.family === 'skeletal-module') {
+    return unit.path.kind === 'skeleton-graph' && prismShapeOf(unit.path) ? 'prism' : 'custom';
+  }
+  const path = unit.path;
   if (path.kind === 'regular-polygon') return 'regular';
   if (spikedPolygonParams(path)) return 'spiked';
   if (starPolygonParams(path)) return 'star';
@@ -60,21 +72,95 @@ function frameShapeOf(path: FramePath): FrameShape {
  * 「可用」= 在当前锚点域上折叠成每个锚点一份。正多边形的边数与尖角多边形的
  * 尖角数都直接等于旋转对称阶，所以两者共用 `compatibleSides` 那份清单。
  */
-function convertFrame(path: FramePath, shape: FrameShape, domain: AnchorDomain): FramePath {
+function convertFrame(path: FramePath, shape: UnitShape, domain: AnchorDomain): FramePath {
   const edgeLengthMm = nominalEdgeLengthMm(path);
   const folded = compatibleSides(domain, 3, 10)[0] ?? 5;
   switch (shape) {
-    case 'regular':
-      return { kind: 'regular-polygon', sides: folded, edgeLengthMm };
     case 'rhombus':
       return rhombusPath(edgeLengthMm, 82);
     case 'spiked':
       return spikedPolygonPath(folded, edgeLengthMm, 2.4);
     case 'star':
       return starPolygonPath(5, 2, edgeLengthMm);
-    case 'custom':
+    case 'regular':
+      return { kind: 'regular-polygon', sides: folded, edgeLengthMm };
+    default:
       return path;
   }
+}
+
+/**
+ * 换形态。跨 `strip-frame` / `skeletal-module` 时要同时改**单元与层**，
+ * 所以它接整份文档而不是一条路径。
+ *
+ * 换到棱柱时必须一并把层摆到位（06-form-space.md §14）：中平面过球心
+ * （`radialOffsetMm = −锚点半径`，即 d = 0）、相位落在 §4 的折叠相位上。
+ * 少任何一个，轨道就从「锚点数/2」翻倍——用户看到的是一团必然互穿的东西，
+ * 而原因藏在两个他还没听说过的坐标里。所以这两步由「换形态」负责，不留给用户去猜。
+ *
+ * 反方向（棱柱 → 平面框）**不动层**：d = 0 对平面框是合法的一档
+ * （§4 的「六个五边形过心」正是它），把它悄悄改回去反而是意外。
+ */
+export function convertUnitShape(
+  doc: PaperBallDocument,
+  placementIndex: number,
+  layerIndex: number,
+  shape: UnitShape,
+): PaperBallDocument {
+  const placement = doc.placements[placementIndex];
+  const layer = placement.layers[layerIndex];
+  const unit = doc.units.find((u) => u.id === layer.unitId);
+  if (!unit || shape === 'custom') return doc;
+  const carrier = buildCarrier(doc.carrier.family, doc.carrier.circumradiusMm);
+  const anchors = anchorsFor(carrier.mesh, placement.anchorDomain);
+  const anchorR = anchors.length > 0 ? Math.hypot(...anchors[0].origin) : 0;
+  const circumradiusMm = buildUnitGeometry(unit).circumradiusMm;
+
+  if (shape === 'prism') {
+    const sides = compatibleSides(placement.anchorDomain, 3, 10)[0] ?? 5;
+    const next: SkeletalModuleUnit = {
+      id: unit.id,
+      family: 'skeletal-module',
+      label: `${sides} 棱柱棱骨架`,
+      // 长细比 1 只是一个中性的起点；哪个比值成立要靠滑块或形状搜索找
+      path: prismPath(prismShapeFrom(sides, circumradiusMm, 1)),
+      strip: unit.strip,
+      joint: unit.family === 'skeletal-module'
+        ? unit.joint
+        : { kind: 'vertex-tab-lock', tabLengthMm: Math.max(8, Math.round(unit.strip.widthMm * 1.6)) },
+      ports: unit.ports,
+    };
+    return {
+      ...doc,
+      units: doc.units.map((u) => (u.id === unit.id ? next : u)),
+      placements: doc.placements.map((p, pi) => (pi !== placementIndex ? p : {
+        ...p,
+        layers: p.layers.map((l, li) => (li !== layerIndex ? l : {
+          ...l,
+          radialOffsetMm: -anchorR,
+          phaseDeg: foldPhasesDeg(carrier, p.anchorDomain, sides)[0] ?? 0,
+        })),
+      })),
+    };
+  }
+
+  // 目标是平面框。从棱柱过来时没有现成的 FramePath，按同样的外接半径造一个正多边形当种子。
+  const seed: FramePath = unit.family === 'strip-frame'
+    ? unit.path
+    : {
+      kind: 'regular-polygon',
+      sides: compatibleSides(placement.anchorDomain, 3, 10)[0] ?? 5,
+      edgeLengthMm: 2 * circumradiusMm * Math.sin(Math.PI / (compatibleSides(placement.anchorDomain, 3, 10)[0] ?? 5)),
+    };
+  const next: UnitProgram = {
+    id: unit.id,
+    family: 'strip-frame',
+    label: unit.label,
+    path: convertFrame(seed, shape, placement.anchorDomain),
+    strip: unit.strip,
+    ports: unit.ports,
+  };
+  return { ...doc, units: doc.units.map((u) => (u.id === unit.id ? next : u)) };
 }
 
 /** {p/q} 里 gcd(p,q) = 1 的那些 q：其余是复合星形，不是一条闭合路径 */
@@ -235,13 +321,23 @@ export function DesignPanel(): JSX.Element {
   const setCoords = (next: LayerCoords, label: string): void => {
     applyDocument((d) => writeCoords(d, placementIndex, layerIndex, next), label);
   };
-  // 相位周期是 360/（单元自身的旋转对称阶）：菱形转 180° 就回到自己，周期是 180° 不是 90°
+  // 相位周期是 360/（单元自身的旋转对称阶）：菱形转 180° 就回到自己，周期是 180° 不是 90°。
+  // 棱柱绕自身中轴的对称阶就是盖边数，所以它与正多边形共用同一条式子。
   const skeleton = isSkeletonPath(unit.path) ? unit.path : null;
-  const frameOrder = skeleton ? 1 : frameRotationalOrder(unit.path as FramePath);
-  const phasePeriodDeg = unit.family === 'strip-frame' ? 360 / frameOrder : 360;
-  const frameShape = skeleton ? 'custom' : frameShapeOf(unit.path as FramePath);
+  const prism = skeleton?.kind === 'skeleton-graph' ? prismShapeOf(skeleton) : null;
+  const frameOrder = prism ? prism.sides : skeleton ? 1 : frameRotationalOrder(unit.path as FramePath);
+  const phasePeriodDeg = skeleton && !prism ? 360 : 360 / frameOrder;
+  const frameShape = unitShapeOf(unit);
   const spikeParams = skeleton ? null : spikedPolygonParams(unit.path as FramePath);
   const starParams = skeleton ? null : starPolygonParams(unit.path as FramePath);
+  // §4 的折叠相位：棱柱靠它把轨道减半，是这个结构成立的条件而不是一处微调
+  const prismFoldPhases = prism
+    ? foldPhasesDeg(
+      buildCarrier(doc.carrier.family, doc.carrier.circumradiusMm),
+      placement.anchorDomain,
+      prism.sides,
+    )
+    : [];
   // 相容律读的是旋转对称阶而不是顶点数（06-form-space.md §3），四种形态共用这句提示
   const orbitHint = `${frameOrder} 阶旋转对称 · `
     + (isOrbitFolded(placement.anchorDomain, frameOrder)
@@ -297,10 +393,86 @@ export function DesignPanel(): JSX.Element {
       <Section
         title={unit.family === 'skeletal-module' ? '单元（skeletal-module）' : '单元（strip-frame）'}
         note={unit.family === 'skeletal-module'
-          ? '多面体棱骨架：每条棱一条直纸带，顶点靠端头折片互锁。'
+          ? '棱骨架：每条棱一条直纸带，顶点靠端头折片互锁。'
           : '平面闭合纸带框：正多边形、菱形、尖角多边形与 {p/q} 星形，都由同一组顶点表达。'}
       >
-        {skeleton?.kind === 'skeleton-graph' && (
+        <SelectField
+          label="形态"
+          value={frameShape}
+          options={[
+            { value: 'regular' as UnitShape, label: '正多边形（平面框）' },
+            { value: 'rhombus' as UnitShape, label: '菱形（平面框）' },
+            { value: 'spiked' as UnitShape, label: '尖角多边形（平面框）' },
+            { value: 'star' as UnitShape, label: '{p/q} 星形（自交，仅预览）' },
+            { value: 'prism' as UnitShape, label: 'n 棱柱（棱骨架）' },
+            ...(frameShape === 'custom'
+              ? [{ value: 'custom' as UnitShape, label: '自定义顶点 / 一般骨架' }]
+              : []),
+          ]}
+          hint={'前四种是平面闭合框，换形态只换顶点、标称边长不变；'
+            + '棱柱是 3D 棱骨架（2n 顶点、3n 条纸带），换过去时会一并把这一层摆到 '
+            + '「中平面过球心 + 折叠相位」上——那两条是它成立的条件，不是微调'}
+          onChange={(shape) => applyDocument(
+            (d) => convertUnitShape(d, placementIndex, layerIndex, shape),
+            '修改单元形态',
+          )}
+        />
+        {prism && (
+          <>
+            <SelectField
+              label="盖边数 n"
+              value={prism.sides}
+              options={SIDE_CHOICES.map((n) => ({
+                value: n,
+                label: isOrbitFolded(placement.anchorDomain, n)
+                  ? `${n} 棱柱 · ${anchorCount / 2} 份 × ${3 * n} 条纸带`
+                  : `${n} 棱柱 · 与 ${axisOrder} 次轴不相容（每根轴留 ${axisOrder} 份）`,
+              }))}
+              hint={`轴阶 ${axisOrder} 必须整除 n，否则同一根轴上留下 ${axisOrder} 份互相旋转的副本；`
+                + '轨道再减半是因为中平面过球心时对映的两个锚点给出同一根棱柱'}
+              onChange={(sides) => applyDocument((d) => {
+                const next = prismShapeFrom(sides, prismCircumradiusMm(prism), prismAspect(prism));
+                const phases = foldPhasesDeg(
+                  buildCarrier(d.carrier.family, d.carrier.circumradiusMm),
+                  placement.anchorDomain,
+                  sides,
+                );
+                return withLayer(
+                  withUnit(d, unit.id, (u) => (u.family === 'skeletal-module'
+                    ? { ...u, label: `${sides} 棱柱棱骨架`, path: prismPath(next) }
+                    : u)),
+                  placementIndex,
+                  layerIndex,
+                  // 折叠相位随 n 变（周期 360/n），换边数不跟着挪就掉出折叠位
+                  (l) => ({ ...l, phaseDeg: phases[0] ?? l.phaseDeg }),
+                );
+              }, '修改棱柱边数')}
+            />
+            <NumberField
+              label="长细比 h / r"
+              value={prismAspect(prism)}
+              min={0.15}
+              max={3}
+              step={0.01}
+              hint={`盖半径 ${prism.capRadiusMm.toFixed(1)} mm、半高 ${prism.capDistanceMm.toFixed(1)} mm；`
+                + `盖边 ${(2 * prism.capRadiusMm * Math.sin(Math.PI / prism.sides)).toFixed(1)} mm、`
+                + `侧杆 ${(2 * prism.capDistanceMm).toFixed(1)} mm。`
+                + '它是棱柱唯一的形状自由度——整体大小由「尺寸 s」控制，两者互不影响'}
+              onChange={(v) => applyDocument((d) => withUnit(d, unit.id, (u) => (
+                u.family === 'skeletal-module'
+                  ? { ...u, path: prismPath(prismShapeFrom(prism.sides, prismCircumradiusMm(prism), v)) }
+                  : u)), '修改棱柱长细比')}
+            />
+            <p className="hint">
+              {`棱柱 = 两片 ${prism.sides} 边形盖 + ${prism.sides} 根侧杆：`
+                + `${2 * prism.sides} 个顶点、${3 * prism.sides} 条纸带、处处 3 价。`
+                + `这根轴上的折叠相位是 ${prismFoldPhases.map((p) => `${p.toFixed(2)}°`).join(' 与 ')}`
+                + '（周期 ' + phasePeriodDeg.toFixed(1) + '°）；相位落在别处时轨道翻倍，'
+                + '在当前尺寸域里必然互穿。'}
+            </p>
+          </>
+        )}
+        {skeleton?.kind === 'skeleton-graph' && !prism && (
           <p className="hint">
             {`一般棱骨架：${skeleton.verticesMm.length} 个顶点、${skeleton.edges.length} 条棱，`
               + '顶点与棱由文档显式给出（多半是从融合结果写回来的）。'
@@ -331,26 +503,6 @@ export function DesignPanel(): JSX.Element {
                   },
                 }
                 : u)), '更换骨架')}
-          />
-        )}
-        {unit.family === 'strip-frame' && (
-          <SelectField
-            label="形态"
-            value={frameShape}
-            options={[
-              { value: 'regular' as FrameShape, label: '正多边形' },
-              { value: 'rhombus' as FrameShape, label: '菱形' },
-              { value: 'spiked' as FrameShape, label: '尖角多边形' },
-              { value: 'star' as FrameShape, label: '{p/q} 星形（自交，仅预览）' },
-              ...(frameShape === 'custom'
-                ? [{ value: 'custom' as FrameShape, label: '自定义顶点' }]
-                : []),
-            ]}
-            hint="换形态只换顶点，标称边长不变；相容律读的是形态的旋转对称阶，不是顶点数"
-            onChange={(shape) => applyDocument((d) => withUnit(d, unit.id, (u) => (
-              u.family === 'strip-frame'
-                ? { ...u, path: convertFrame(u.path, shape, placement.anchorDomain) }
-                : u)), '修改单元形态')}
           />
         )}
         {unit.family === 'strip-frame' && unit.path.kind === 'regular-polygon' && (
@@ -465,7 +617,7 @@ export function DesignPanel(): JSX.Element {
           </p>
         )}
         <NumberField
-          label={unit.family === 'skeletal-module' ? '棱长' : '边长'}
+          label={unit.family === 'skeletal-module' ? '最长棱' : '边长'}
           unit="mm"
           value={nominalEdgeLengthMm(unit.path)}
           min={10}
@@ -475,11 +627,25 @@ export function DesignPanel(): JSX.Element {
             ? `顶点落在母体外接球上时棱长 = 外接半径 × `
               + `${skeletonEdgePerCircumradius(unit.path.solid).toFixed(3)} = `
               + `${(doc.carrier.circumradiusMm * skeletonEdgePerCircumradius(unit.path.solid)).toFixed(1)} mm`
-            : undefined}
-          onChange={(v) => applyDocument((d) => withUnit(d, unit.id, (u) => (u.family === 'skeletal-module'
-            ? { ...u, path: { ...u.path, edgeLengthMm: v } }
-            // 一般多边形按比例缩放全部顶点，形状与旋转对称阶都不变
-            : { ...u, path: scaleFrameToEdgeLength(u.path, v) })), '修改边长')}
+            : prism
+              ? '一般骨架各棱不等长，这里读的是最长的一条（棱柱上是盖边或侧杆里更长的那个）；'
+                + '拖它等于整体等比缩放，形状不变'
+              : undefined}
+          onChange={(v) => applyDocument((d) => withUnit(d, unit.id, (u) => {
+            if (u.family !== 'skeletal-module') {
+              // 一般多边形按比例缩放全部顶点，形状与旋转对称阶都不变
+              return { ...u, path: scaleFrameToEdgeLength(u.path, v) };
+            }
+            const current = nominalEdgeLengthMm(u.path);
+            // 一般骨架没有 `edgeLengthMm` 字段（各棱可以不等长），只能整体等比缩放。
+            // 往 skeleton-graph 上写一个 edgeLengthMm 会造出一个谁也不读的字段。
+            return {
+              ...u,
+              path: u.path.kind === 'polyhedral-skeleton'
+                ? { ...u.path, edgeLengthMm: v }
+                : scaleSkeletonPath(u.path, current > 0 ? v / current : 1),
+            };
+          }), '修改边长')}
         />
         {unit.family === 'skeletal-module' && (
           <NumberField
@@ -720,6 +886,27 @@ export function DesignPanel(): JSX.Element {
                 + '同一尺寸下相位相反的两个点是互为镜像的两个形状，不是同一形状的微调'}
               onChange={(v) => setCoords({ ...coords, phaseDeg: v }, '修改相位')}
             />
+            {prismFoldPhases.length > 0 && (
+              <div className="field">
+                <div className="button-row wrap">
+                  {prismFoldPhases.map((p) => (
+                    <button
+                      type="button"
+                      key={p}
+                      className={Math.abs(coords.phaseDeg - p) < 1e-6 ? 'primary' : ''}
+                      onClick={() => setCoords({ ...coords, phaseDeg: p }, '对齐到折叠相位')}
+                    >
+                      {`折叠相位 ${p.toFixed(2)}°`}
+                    </button>
+                  ))}
+                </div>
+                <small className="hint">
+                  棱柱只在这两个相位上把轨道减半（§4）：与轴垂直的群 2 次轴此时正好是棱柱
+                  自己的 2 次轴，轴两端的两个锚点给出同一根棱柱。别处的相位不是「差一点」，
+                  是另一个结构——{anchorCount} 份而不是 {anchorCount / 2} 份。
+                </small>
+              </div>
+            )}
             <CoordSlider
               label="尺寸 s"
               value={coords.sizeFactor}
@@ -748,8 +935,12 @@ export function DesignPanel(): JSX.Element {
               placementIndex={placementIndex}
               layerIndex={layerIndex}
               axis="distanceFactor"
-              hint={`单元平面到球心的距离 / R。0 = 过球心，${(anchorRadiusMm / doc.carrier.circumradiusMm).toFixed(3)} = 贴在锚点上，1 = 外接球。`
-                + '**d 才是「交错还是套着」的旋钮**：深 d 区（d ≈ 1/3）单元切进球心附近才谈得上互穿'}
+              hint={prism
+                ? '棱柱的 d 是**中平面**到球心的距离 / R，而它必须为 0：'
+                  + '中平面一旦偏离球心，对映的两个锚点就不再给出同一根棱柱，轨道立刻翻倍。'
+                  + '这不是一处可调参数，是这个结构成立的条件'
+                : `单元平面到球心的距离 / R。0 = 过球心，${(anchorRadiusMm / doc.carrier.circumradiusMm).toFixed(3)} = 贴在锚点上，1 = 外接球。`
+                  + '**d 才是「交错还是套着」的旋钮**：深 d 区（d ≈ 1/3）单元切进球心附近才谈得上互穿'}
               onChange={(v) => setCoords({ ...coords, distanceFactor: v }, '修改轴距')}
             />
             <SnapToFusionButton
@@ -981,6 +1172,9 @@ function SnapToFusionButton(props: {
   const [note, setNote] = useState<string | null>(null);
   const structure = structureOfLayer(doc, placementIndex, layerIndex);
   if (!structure) return null;
+  // 三条坐标都被结构钉死时没有可下降的方向（棱柱就是这样）：融合点要么就在脚下，
+  // 要么根本不在这个结构的域里。给一个永远返回 null 的按钮只会让人以为是自己没调对。
+  if (Object.keys(structure.pinned).length > 0) return null;
 
   return (
     <div className="field">

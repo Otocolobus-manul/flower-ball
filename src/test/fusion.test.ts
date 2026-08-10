@@ -465,7 +465,7 @@ describe('§13.7 写回：把融合结果变成一份不再画重的文档', () 
 });
 
 describe('§13.8 吸附：把坐标往重合方向拉，找出融合点', () => {
-  const STRUCTURE = enumerateStructures({ frames: ['regular'] })
+  const STRUCTURE = enumerateStructures({ kinds: ['regular'] })
     .find((s) => s.id === 'vertices/p3')!;
 
   it('目标函数在精确 FIT 点上确实趋于 0', () => {

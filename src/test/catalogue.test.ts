@@ -12,7 +12,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import {
-  createCompoundDocument, createDefaultDocument, createFitDocument,
+  createCompoundDocument, createDefaultDocument, createFitDocument, createPrismDocument,
   createRhombiDocument, createSpikedDocument, createStackedDocument,
 } from '../domain/document.ts';
 import { buildCarrier } from '../kernel/carriers.ts';
@@ -229,6 +229,44 @@ describe('§3 逐个形状：文档里的每一个数', () => {
       .reduce((m, v) => Math.min(m, v.clearanceMm), 0)).toBeCloseTo(-5.5, 2);
   });
 
+  it('3.8 六个互穿五棱柱', () => {
+    const r = measure(createPrismDocument('penta6'));
+    expect(r.coords).toHaveLength(1);
+    // §4 的折叠相位，不是可调值；d = 0 是中平面过球心
+    expect(r.coords[0].phaseDeg).toBe(0);
+    expect(r.coords[0].s).toBeCloseTo(1.0, 6);
+    // 只能比到 5 位：`measure` 用的是 §1 那张表里**四舍五入到 6 位**的锚点半径比，
+    // 而文档里存的是全精度的那个数。差的正是截断误差，不是几何偏差
+    // （`prism.test.ts` 用内核算出来的锚点半径比到 9 位）。
+    expect(r.coords[0].d).toBeCloseTo(0, 5);
+    // 一般骨架的「标称边长」取最长的一条：盖边 68.61 > 侧杆 27.85
+    expect(r.coords[0].edgeLengthMm).toBeCloseTo(68.61, 2);
+    expect([r.instances, r.components, r.crossings]).toEqual([90, 6, 120]);
+    expect(r.minGapMm).toBeCloseTo(3.80, 2);
+    expect(r.gapRatio).toBeCloseTo(0.0554, 4);
+    expect(r.minAtInterior).toBe(true);
+    expect(r.foldMarginMm).toBeCloseTo(0.86, 2);
+    expect(r.linking).toBe('-2:3,-1:97,0:341,1:94,2:5');
+    expect(r.allLinked).toBe(true);
+    expect(r.errorCodes).toEqual([]);
+  });
+
+  it('3.9 十个互穿三棱柱', () => {
+    const r = measure(createPrismDocument('tri10'));
+    expect(r.coords[0].phaseDeg).toBe(30);
+    expect(r.coords[0].s).toBeCloseTo(1.0, 6);
+    expect(r.coords[0].d).toBeCloseTo(0, 9);
+    expect(r.coords[0].edgeLengthMm).toBeCloseTo(95.92, 2);
+    expect([r.instances, r.components, r.crossings]).toEqual([90, 10, 480]);
+    expect(r.minGapMm).toBeCloseTo(4.46, 2);
+    expect(r.gapRatio).toBeCloseTo(0.0465, 4);
+    expect(r.minAtInterior).toBe(true);
+    expect(r.foldMarginMm).toBeCloseTo(0.97, 2);
+    expect(r.linking).toBe('-1:137,0:498,1:85');
+    expect(r.allLinked).toBe(true);
+    expect(r.errorCodes).toEqual([]);
+  });
+
   it('3.2 与 3.7 是同一个形状：间距比一致，只是写法不同', () => {
     const structure = enumerateStructures().find((s) => s.id === 'vertices/p3')!;
     const fused = measure(formDocument(createDefaultDocument(), structure, {
@@ -245,6 +283,7 @@ describe('§4 判读须知', () => {
     for (const doc of [
       createDefaultDocument(), createSpikedDocument(), createRhombiDocument(),
       createCompoundDocument(), createStackedDocument(), createFitDocument(),
+      createPrismDocument('penta6'), createPrismDocument('tri10'),
     ]) {
       const carrier = buildCarrier(doc.carrier.family, doc.carrier.circumradiusMm);
       expect(sampleCenterlines(doc, carrier).minAtInterior).toBe(true);

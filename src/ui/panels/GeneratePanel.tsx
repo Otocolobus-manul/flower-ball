@@ -2,11 +2,19 @@ import {
   canGenerate, canSearchForms, cancelFormSearch, generate, replaceDocument, searchForms, useAppState,
 } from '../store.ts';
 import { DEFAULT_SAFE_DOMAIN, GENERATOR_VERSION } from '../../generator/bounded.ts';
-import { FORM_SEARCH_VERSION } from '../../generator/formSearch.ts';
+import { FORM_SEARCH_VERSION, type FormCandidate } from '../../generator/formSearch.ts';
 
 function fmt(n: number, digits = 1): string {
   return Number.isFinite(n) ? n.toFixed(digits) : '—';
 }
+
+/** 第四条连续坐标在每种形态里叫什么（06-form-space.md §10 / §14） */
+const SHAPE_PARAM_LABEL: Readonly<Record<FormCandidate['structure']['unitKind'], string>> = {
+  regular: '形状',
+  spiked: '尖角比',
+  rhombus: '锐角',
+  prism: '长细比',
+};
 
 /** §5.3 的读法：边长/最大宽 ≈ 8 好折，> 20 要么球很大要么纸带很窄 */
 function foldability(edgePerWidth: number): { label: string; className: string } {
@@ -29,15 +37,18 @@ function FormSearchSection(): JSX.Element {
         <h3>形状搜索</h3>
         <p className="section-note">
           枚举「花球还能长成什么样」，而不是在已知结构里调参（{FORM_SEARCH_VERSION}）。
-          L1 穷举结构坐标（轴轨道 × 边数），L2 只用中心线在 (相位, 尺寸, 轴距) 上搜可行集，
-          L3 用完整内核二分出最大纸带宽并倒推最小球半径。判据是
+          L1 穷举结构坐标（轴轨道 × 形态 × 边数），L2 只用中心线在 (相位, 尺寸, 轴距, 形状参数)
+          上搜可行集，L3 用完整内核二分出最大纸带宽并倒推最小球半径。判据是
           <strong>Gauss linking number ≠ 0</strong>（真互锁）与<strong>最小杆间距</strong>（snug fit）。
+          形态含 <strong>n 棱柱</strong>（3D 棱骨架，06-form-space.md §14）：它把相位、
+          尺寸、轴距三条都钉死，整个预算落在长细比上。
         </p>
         {!supported && (
           <p className="section-note">
-            当前设计不在这条枚举的范围内：骨架单元的结构由单元自身决定（06-form-space.md §10），
+            当前设计不在这条枚举的范围内：一般骨架单元（FIT 的四面体、融合写回的图）的结构
+            由顶点表本身决定，不在任何离散枚举里（06-form-space.md §10）；
             多族组合还多一个「两族相对相位」的自由度，直接跑会丢掉第二族（§7 第 4 条）。
-            两种情况都不提供搜索，而不是让它悄悄改写设计。
+            两种情况都不提供搜索，而不是让它悄悄改写设计。棱柱是例外——它有离散枚举，搜得动。
           </p>
         )}
         <div className="button-row">
@@ -100,10 +111,10 @@ function FormSearchSection(): JSX.Element {
                     {/* 形状参数是第四条连续坐标，不显示的话三个尖角比不同的候选长得一模一样 */}
                     {c.coords.shapeParam !== undefined && (
                       <span>
-                        {c.structure.frame === 'rhombus' ? '锐角' : '尖角比'}
+                        {SHAPE_PARAM_LABEL[c.structure.unitKind]}
                         {' '}
-                        {fmt(c.coords.shapeParam, c.structure.frame === 'rhombus' ? 1 : 3)}
-                        {c.structure.frame === 'rhombus' ? '°' : ''}
+                        {fmt(c.coords.shapeParam, c.structure.unitKind === 'rhombus' ? 1 : 3)}
+                        {c.structure.unitKind === 'rhombus' ? '°' : ''}
                       </span>
                     )}
                     <span>杆间距 {fmt(c.metrics.minGapMm, 2)} mm</span>

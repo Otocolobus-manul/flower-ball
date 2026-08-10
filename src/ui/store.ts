@@ -10,6 +10,7 @@ import type { FabricationPlan } from '../fabrication/types.ts';
 import {
   inlineFormSearchExecutor, inlineGeometryExecutor, inlineSearchExecutor,
 } from '../executor/geometry.ts';
+import { prismShapeOf } from '../kernel/prism.ts';
 import { candidateSortKey, type Candidate } from '../generator/bounded.ts';
 import type { FormSearchOptions, FormSearchResult } from '../generator/formSearch.ts';
 import { saveProject } from '../storage/projects.ts';
@@ -268,18 +269,22 @@ export async function generate(budget = 8): Promise<void> {
 
 /**
  * 形状搜索：枚举「花球还能长成什么样」，而不是在已知结构里调参。
- * 需要一份 strip-frame 单元当模板——骨架单元的结构由单元自身决定，不在这条枚举里。
  */
 export function canSearchForms(doc: PaperBallDocument): boolean {
   // 枚举的是**单族**的结构坐标：组合多一个「两族相对相位」的自由度，
   // 直接跑会把第二族丢掉（06-form-space.md §7.3 第 4 条）。
   //
-  // 单元只要求是 `strip-frame`：形态（正多边形 / 尖角 / 菱形）自 v0.8 起是
-  // 枚举的一部分，搜索会按结构自己造路径，所以载入一个尖角候选之后
-  // **还能再搜**——以前这里卡着 `regular-polygon`，载入完就搜不动了。
-  // 骨架单元仍然不在这条枚举里：它的结构由单元自身决定。
+  // 单元形态（正多边形 / 尖角 / 菱形 / 棱柱）自 v0.8 起是枚举的一部分，
+  // 搜索会按结构自己造路径，所以载入一个候选之后**还能再搜**——
+  // 以前这里卡着 `regular-polygon`，载入完就搜不动了。
+  //
+  // 棱柱是唯一进得来的骨架单元（06-form-space.md §14）：它有一条离散枚举
+  // （轴轨道 × 盖边数 × 两个折叠相位）。其余骨架——FIT 的四面体、融合写回的
+  // 一般图——的结构由顶点表本身决定，不在任何离散枚举里，仍然不提供。
   const unit = doc.units[0];
-  return unit?.family === 'strip-frame' && doc.placements.length === 1;
+  if (doc.placements.length !== 1) return false;
+  if (unit?.family === 'strip-frame') return true;
+  return unit?.path.kind === 'skeleton-graph' && prismShapeOf(unit.path) !== null;
 }
 
 export async function searchForms(options: FormSearchOptions = {}): Promise<void> {

@@ -3,8 +3,9 @@ import {
   deleteProject, isStorageAvailable, listProjects, loadProject, type ProjectSummary,
 } from '../../storage/projects.ts';
 import {
-  createCompoundDocument, createDefaultDocument, createFitDocument, createRhombiDocument,
-  createSpikedDocument, createStackedDocument, documentFromJson, documentToJson,
+  createCompoundDocument, createDefaultDocument, createFitDocument, createPrismDocument,
+  createRhombiDocument, createSpikedDocument, createStackedDocument, documentFromJson,
+  documentToJson,
 } from '../../domain/document.ts';
 import { downloadText, pickTextFile, slugify } from '../../storage/files.ts';
 import { replaceDocument, saveCurrentProject, setStatus, useAppState } from '../store.ts';
@@ -80,6 +81,20 @@ export function ProjectsPanel(): JSX.Element {
             title="20 根三次轴上各叠三个三角形：同一族的多个同心层，把单层框中间那个大洞填上；代价是球要做到 R = 80 mm"
           >
             新建（二十摞三角形）
+          </button>
+          <button
+            type="button"
+            onClick={() => replaceDocument(createPrismDocument('penta6', `prism-${Date.now().toString(36)}`), '新建五棱柱')}
+            title="6 个五棱柱、90 条纸带：单元是 3D 棱骨架而不是平面框（2n 顶点、3n 条棱、处处 3 价）。目前最松的一个形状——R = 48 上 5 mm 纸带还有 +1.7 mm 折向余量"
+          >
+            新建（六个互穿五棱柱）
+          </button>
+          <button
+            type="button"
+            onClick={() => replaceDocument(createPrismDocument('tri10', `prism-${Date.now().toString(36)}`), '新建三棱柱')}
+            title="10 个三棱柱、90 条纸带：参考照片里那种「六边形轮廓 + 中间一根竖杆」的斜棱柱。它压着线过，R = 60 上 5 mm 纸带只剩 +0.4 mm 余量"
+          >
+            新建（十个互穿三棱柱）
           </button>
           <button
             type="button"

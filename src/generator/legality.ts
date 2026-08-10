@@ -31,10 +31,12 @@
  * 算成折不出来。当前点的准确判断由 `buildModel` 给（折向余量、诊断、等级），
  * 界面照着显示就行，不必为了铺满一条带去编估算值。
  */
-import type { PaperBallDocument, StripFrameUnit } from '../domain/types.ts';
+import { isSkeletonPath, type PaperBallDocument, type UnitProgram } from '../domain/types.ts';
 import { buildCarrier, type Carrier } from '../kernel/carriers.ts';
 import { anchorsFor, type AnchorDomain } from '../kernel/anchors.ts';
 import { buildUnitGeometry, nominalEdgeLengthMm, scaleFrameToEdgeLength } from '../kernel/stripFrame.ts';
+import { scaleSkeletonPath } from '../kernel/skeleton.ts';
+import { prismShapeOf } from '../kernel/prism.ts';
 import { anchorRadiusMm, centerlineLoops, linkingOfLoops, sampleCenterlines } from './formSearch.ts';
 
 /** 三个连续坐标（06-form-space.md §2） */
@@ -91,7 +93,9 @@ export function readCoords(
  * - **多层**：改 `layer.scale`。一摞同心层共用一份单元，尺寸差只能落在这里
  *   （见 `formSearch.ts` 的 `formDocument`），去改单元路径会把整摞层一起放大。
  *
- * 骨架单元不走这里：`carrier` 锚点下 φ 与 d 必须为 0，s 就是棱长本身。
+ * **骨架单元也走这里**（棱柱，06-form-space.md §14）：它的三条坐标含义与平面框
+ * 逐字相同，缩放同样是「按外接半径整体等比」，只是缩的是顶点表而不是平面顶点。
+ * `carrier` 锚点例外——那里没有相位与径向偏移可言（文档校验要求二者为 0）。
  */
 export function writeCoords(
   doc: PaperBallDocument,
@@ -101,8 +105,9 @@ export function writeCoords(
   carrier?: Carrier,
 ): PaperBallDocument {
   const found = unitOfLayer(doc, placementIndex, layerIndex);
-  if (!found || found.unit.family !== 'strip-frame') return doc;
+  if (!found) return doc;
   const { placement, unit } = found;
+  if (placement.anchorDomain === 'carrier') return doc;
   const R = doc.carrier.circumradiusMm;
   const c = carrier ?? buildCarrier(doc.carrier.family, R);
   const anchorR = anchorRadiusMm(c, placement.anchorDomain);
@@ -114,11 +119,13 @@ export function writeCoords(
   // 一般多边形（菱形、尖角）没有「边长 = f(外接半径)」的闭式，
   // 但按比例缩放对两者都成立，形状与旋转对称阶都不变。
   const factor = geo.circumradiusMm > 0 ? targetCircumradius / geo.circumradiusMm : 1;
-  const nextUnit: StripFrameUnit = singleLayer
+  const nextUnit: UnitProgram = singleLayer
     ? {
       ...unit,
-      path: scaleFrameToEdgeLength(unit.path, nominalEdgeLengthMm(unit.path) * factor),
-    }
+      path: isSkeletonPath(unit.path)
+        ? scaleSkeletonPath(unit.path, factor)
+        : scaleFrameToEdgeLength(unit.path, nominalEdgeLengthMm(unit.path) * factor),
+    } as UnitProgram
     : unit;
 
   return {
@@ -223,11 +230,7 @@ export function* scanAxis(
   const current = readCoords(doc, placementIndex, layerIndex, carrier);
   if (!current) return;
 
-  // 期望实例数：每族每层一份 × 该族的锚点数。多出来说明轨道没折叠，
-  // 少了说明有实例被去重并掉（例如两层重合）——两者都不是想要的形状。
-  const expected = doc.placements.reduce(
-    (n, p) => n + p.layers.length * anchorCountOf(carrier, p.anchorDomain), 0,
-  );
+  const expected = expectedInstancesOfDocument(doc, carrier);
 
   // 单种子：群在各锚点域上都是传递的，一个种子的群轨道就是完整轨道
   const seeded = (options.seedOnly ?? true)
@@ -246,4 +249,32 @@ export function* scanAxis(
 
 function anchorCountOf(carrier: Carrier, domain: AnchorDomain): number {
   return domain === 'carrier' ? 1 : anchorsFor(carrier.mesh, domain).length;
+}
+
+/**
+ * 这份文档在「结构正确」时应当产生多少条纸带。
+ *
+ * 平面框是「每族每层一份 × 该族锚点数」——多出来说明轨道没折叠，
+ * 少了说明有实例被去重并掉（例如两层重合），两者都不是想要的形状。
+ *
+ * 棱柱（06-form-space.md §14）差两个因子，而且**两个都必须写进期望值**：
+ * 一份拷贝有 3n 条纸带，且中平面过球心时对映的两个锚点给出同一根棱柱、轨道减半。
+ * 把减半写进期望值，等于让合法带直接回答「哪些相位能得到 10 根棱柱」——
+ * 拖出折叠相位时带会立刻变红并说「轨道没折叠」，那正是用户需要看到的那句话。
+ */
+export function expectedInstancesOfDocument(doc: PaperBallDocument, carrier: Carrier): number {
+  let total = 0;
+  for (const placement of doc.placements) {
+    const anchors = anchorCountOf(carrier, placement.anchorDomain);
+    for (const layer of placement.layers) {
+      const unit = doc.units.find((u) => u.id === layer.unitId);
+      const prism = unit && unit.path.kind === 'skeleton-graph'
+        ? prismShapeOf(unit.path)
+        : null;
+      total += prism
+        ? (anchors / 2) * 3 * prism.sides
+        : anchors * (unit ? buildUnitGeometry(unit).loops.length : 1);
+    }
+  }
+  return total;
 }

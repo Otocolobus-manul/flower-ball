@@ -206,13 +206,13 @@ describe('§5.1 Gauss linking number', () => {
 describe('§8 形状搜索', () => {
   it('L1 只枚举相容结构，includeUnfolded 才放完整轨道模式进来', () => {
     // 只看正多边形那一档时，枚举与形态引入之前逐字相同
-    expect(enumerateStructures({ frames: ['regular'] }).map((s) => s.id)).toEqual([
+    expect(enumerateStructures({ kinds: ['regular'] }).map((s) => s.id)).toEqual([
       'faces/p5', 'faces/p10',
       'vertices/p3', 'vertices/p6', 'vertices/p9',
       'edges/p4', 'edges/p6', 'edges/p8', 'edges/p10',
     ]);
     expect(enumerateStructures().every((s) => s.folded)).toBe(true);
-    const all = enumerateStructures({ includeUnfolded: true, frames: ['regular'] });
+    const all = enumerateStructures({ includeUnfolded: true, kinds: ['regular'] });
     expect(all).toHaveLength(3 * 8);
     expect(all.filter((s) => !s.folded).length).toBe(3 * 8 - 9);
   });
@@ -236,7 +236,7 @@ describe('§8 形状搜索', () => {
       expect(s.rotationalOrder % (s.axisOrder ?? 1)).toBe(0);
       expect(s.phasePeriodDeg).toBeCloseTo(360 / s.rotationalOrder, 9);
       // 只有带形状参数的形态才有取值域，且缺省值落在域内
-      if (s.frame === 'regular') expect(s.shapeRange).toBeNull();
+      if (s.unitKind === 'regular') expect(s.shapeRange).toBeNull();
       else {
         expect(s.shapeRange).not.toBeNull();
         expect(s.defaultShape!).toBeGreaterThanOrEqual(s.shapeRange![0]);
@@ -246,24 +246,24 @@ describe('§8 形状搜索', () => {
   });
 
   it('L1 形状参数的取值域避开退化点：尖角比 > 1、菱形锐角 ≠ 90°', () => {
-    for (const s of enumerateStructures({ frames: ['spiked'] })) {
+    for (const s of enumerateStructures({ kinds: ['spiked'] })) {
       // 下界是「凹角被拉直」的那个比（1/cos(π/k)），恒 > 1：
       // 比 = 1 时 2k 个顶点落在同一半径上，成了正 2k 边形，阶从 k 跳到 2k
       expect(s.shapeRange![0]).toBeGreaterThan(1);
       expect(s.shapeRange![0]).toBeGreaterThan(straightNotchSpikeRatio(s.sides));
     }
-    const rhombus = enumerateStructures({ frames: ['rhombus'] })[0];
+    const rhombus = enumerateStructures({ kinds: ['rhombus'] })[0];
     // 90° 是正方形，阶从 2 跳到 4
     expect(rhombus.shapeRange![1]).toBeLessThan(90);
   });
 
   it('L1 形态进结构签名：3 尖角与正 3 边形不会被当成同一个结构', () => {
-    const spiked = enumerateStructures({ frames: ['spiked'] }).find((s) => s.id === 'vertices/spike3')!;
-    const regular = enumerateStructures({ frames: ['regular'] }).find((s) => s.id === 'vertices/p3')!;
+    const spiked = enumerateStructures({ kinds: ['spiked'] }).find((s) => s.id === 'vertices/spike3')!;
+    const regular = enumerateStructures({ kinds: ['regular'] }).find((s) => s.id === 'vertices/p3')!;
     // 两者的 sides 与 rotationalOrder 都是 3，只有 frame 分得开它们
     expect(spiked.sides).toBe(regular.sides);
     expect(spiked.rotationalOrder).toBe(regular.rotationalOrder);
-    expect(spiked.frame).not.toBe(regular.frame);
+    expect(spiked.unitKind).not.toBe(regular.unitKind);
   });
 
   /**
@@ -292,7 +292,9 @@ describe('§8 形状搜索', () => {
   });
 
   it('framePathFor 造出来的路径外接半径正确，旋转对称阶与结构一致', () => {
-    for (const s of enumerateStructures()) {
+    // 棱柱不在这里：它不是平面框（06-form-space.md §14），路径由 `prismPath` 造，
+    // 同样的两项由 `prism.test.ts` 断言。`framePathFor` 对它显式抛错而不是硬凑一条路径。
+    for (const s of enumerateStructures({ kinds: ['regular', 'spiked', 'rhombus'] })) {
       const path = framePathFor(s, 40, s.defaultShape);
       const geo = buildUnitGeometry({
         ...(base.units[0] as StripFrameUnit), path,
@@ -374,7 +376,7 @@ describe('§8 形状搜索', () => {
     const bySize = [...candidates].sort(
       (a, b) => a.metrics.minCarrierRadiusMm - b.metrics.minCarrierRadiusMm,
     );
-    expect(bySize.slice(0, 2).every((c) => c.structure.frame === 'spiked')).toBe(true);
+    expect(bySize.slice(0, 2).every((c) => c.structure.unitKind === 'spiked')).toBe(true);
     // 最好的那个只要 R ≈ 22 mm——旧域（s ≤ 1.15）下同一个结构要 45 mm
     expect(bySize[0].metrics.minCarrierRadiusMm).toBeLessThan(30);
     // 而它确实用到了旧域外的尺寸
@@ -402,14 +404,14 @@ describe('§8 形状搜索', () => {
    */
   it('30 正方形要很大的球——尺寸后果必须提前说，而不是最后一步炸出来', () => {
     const { candidates } = searchForms(base, {
-      domains: ['edges'], minSides: 4, maxSides: 4, frames: ['regular'],
+      domains: ['edges'], minSides: 4, maxSides: 4, kinds: ['regular'],
     });
     expect(candidates).toHaveLength(1);
     expect(candidates[0].metrics.minCarrierRadiusMm).toBeGreaterThan(70);
     expect(candidates[0].metrics.edgePerWidth).toBeGreaterThan(20);
     // 比默认花球费得多：那是 36 mm
     const pentagon = searchForms(base, {
-      domains: ['faces'], minSides: 5, maxSides: 5, frames: ['regular'],
+      domains: ['faces'], minSides: 5, maxSides: 5, kinds: ['regular'],
     }).candidates[0];
     expect(candidates[0].metrics.minCarrierRadiusMm)
       .toBeGreaterThan(pentagon.metrics.minCarrierRadiusMm * 2);

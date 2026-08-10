@@ -7,6 +7,7 @@ import {
   SKELETON_SOLIDS,
   isSkeletonPath,
   type PaperBallDocument,
+  type Point3Mm,
   type SkeletalModuleUnit,
   type StripFrameUnit,
 } from './types.ts';
@@ -285,6 +286,14 @@ export const DODECAHEDRON_EDGE_ANCHOR_PER_CIRCUMRADIUS = (3 + Math.sqrt(5))
   / (Math.sqrt(3) * (1 + Math.sqrt(5)));
 
 /**
+ * 十二面体面心（5 次轴锚点）到球心的距离 / 外接半径 = 内切半径比 ≈ 0.7946545。
+ * 与上面那条同一个理由与同一份守卫（`prism.test.ts` 对着 `anchorsFor(mesh,'faces')` 复核）。
+ * 顶点锚点不需要常量——它就是外接半径本身，比值恒为 1。
+ */
+export const DODECAHEDRON_FACE_ANCHOR_PER_CIRCUMRADIUS = Math.sqrt((25 + 11 * Math.sqrt(5)) / 10)
+  / ((Math.sqrt(3) * (1 + Math.sqrt(5))) / 2);
+
+/**
  * 30 个互穿菱形（06-form-space.md §10 第 6 条）。
  *
  * 第一个**非正多边形**单元：菱形有 4 个顶点，旋转对称阶却是 **2**，
@@ -486,6 +495,160 @@ export function createStackedDocument(seed = 'stacked-001'): PaperBallDocument {
     }],
     // §6：复合体的上下关系是几何给定的
     weave: { ...base.weave, mode: 'none' },
+  };
+}
+
+/**
+ * 棱柱预设（06-form-space.md §14）。
+ *
+ * 参考照片（`ced61fa…jpg` / `d78bcce…jpg`）里的单元不是平面框，是**斜棱柱线框**：
+ * 六边形外轮廓 + 中间一根竖杆、两端各一个三向节点，正是三棱柱斜看的投影。
+ * 它落在既有的 `skeleton-graph` 上——2n 个顶点、3n 条棱、处处 3 价——
+ * 与 FIT 的四面体单元同一族，几何内核一行都不用改。
+ *
+ * 三条连续坐标的含义逐字不变（见 `kernel/prism.ts` 文件头）：
+ * `φ` 是棱柱绕自身中轴的相位、`s` 是棱柱外接半径 / R、`d` 是**中平面**到球心的距离 / R。
+ * 两个预设都取 `d = 0`（中平面过球心）与 §4 的折叠相位——两者缺一，
+ * 轨道就从「锚点数 / 2」翻倍回「锚点数」，在当前尺寸域里必然互穿。
+ *
+ * **`s` 对这两个预设是纯缩放**：`d = 0` 时整个结构不碰母体，改 `s` 只是等比放大，
+ * 间距比一点不变（实测沿 s 轴恒为 0.0477）。所以 `s = 1` 是一个规范化选择——
+ * 棱柱外接半径就等于 R，成品球的大小直接读 R。
+ */
+interface PrismPreset {
+  readonly id: string;
+  readonly name: string;
+  readonly anchorDomain: 'faces' | 'vertices';
+  /** 锚点半径 / R：面心是内切半径比，顶点就是 1 */
+  readonly anchorPerCircumradius: number;
+  readonly sides: number;
+  readonly circumradiusMm: number;
+  /** 长细比 h / r */
+  readonly aspect: number;
+  /** §4 的折叠相位之一（度）；`kernel/prism.ts` 的 `foldPhasesDeg` 解出来的 */
+  readonly phaseDeg: number;
+  readonly widthMm: number;
+  readonly note: string;
+}
+
+export const PRISM_PRESETS: Readonly<Record<'penta6' | 'tri10', PrismPreset>> = {
+  // 6 个五棱柱、90 条纸带。**两个预设的参数都是形状搜索自己找出来的**
+  // （`searchForms({ kinds: ['prism'] })` 的两条候选），不是手调的：
+  // 这样「枚举器能复现交付的预设」是一件可断言的事（`prism.test.ts` 守着）。
+  penta6: {
+    id: 'penta6',
+    name: '六个互穿五棱柱',
+    anchorDomain: 'faces',
+    anchorPerCircumradius: DODECAHEDRON_FACE_ANCHOR_PER_CIRCUMRADIUS,
+    sides: 5,
+    circumradiusMm: 60,
+    aspect: 0.2386,
+    phaseDeg: 0,
+    widthMm: 5.5,
+    note: '5 次面轴上的 12 个锚点因中平面过球心而两两重合，剩 6 份',
+  },
+  // 10 个三棱柱、90 条纸带。它比五棱柱紧一档：R = 60 上 5 mm 纸带余量 +0.97 mm，
+  // R = 56 掉到 +0.61，再小就为负。要更宽的纸带只能放大球。
+  tri10: {
+    id: 'tri10',
+    name: '十个互穿三棱柱',
+    anchorDomain: 'vertices',
+    anchorPerCircumradius: 1,
+    sides: 3,
+    circumradiusMm: 60,
+    aspect: 0.4168,
+    phaseDeg: 30,
+    widthMm: 5,
+    note: '3 次顶点轴上的 20 个锚点两两重合，剩 10 份',
+  },
+};
+
+/**
+ * `kernel/prism.ts` 的 `prismPath` 的等价写法（`domain/` 不依赖 `kernel/`）。
+ * 两者逐点相同由 `prism.test.ts` 守着——顶点与棱的**顺序**也必须一致，
+ * 模板编号是按棱序给的。
+ */
+function prismVertices(sides: number, capRadiusMm: number, capDistanceMm: number): Point3Mm[] {
+  const out: Point3Mm[] = [];
+  for (const sign of [1, -1]) {
+    for (let k = 0; k < sides; k++) {
+      const a = (2 * Math.PI * k) / sides;
+      out.push([capRadiusMm * Math.cos(a), capRadiusMm * Math.sin(a), sign * capDistanceMm]);
+    }
+  }
+  return out;
+}
+
+function prismEdges(sides: number): [number, number][] {
+  const out: [number, number][] = [];
+  for (let k = 0; k < sides; k++) out.push([k, (k + 1) % sides]);
+  for (let k = 0; k < sides; k++) out.push([sides + k, sides + ((k + 1) % sides)]);
+  for (let k = 0; k < sides; k++) out.push([k, sides + k]);
+  return out;
+}
+
+export function createPrismDocument(
+  presetId: keyof typeof PRISM_PRESETS = 'penta6',
+  seed = `prism-${presetId}`,
+): PaperBallDocument {
+  const now = new Date().toISOString();
+  const p = PRISM_PRESETS[presetId];
+  const base = createDefaultDocument(seed);
+  const capRadiusMm = p.circumradiusMm / Math.hypot(1, p.aspect);
+  const capDistanceMm = capRadiusMm * p.aspect;
+  const unit: SkeletalModuleUnit = {
+    id: 'unit_prism',
+    family: 'skeletal-module',
+    label: `${p.sides} 棱柱棱骨架`,
+    path: {
+      kind: 'skeleton-graph',
+      verticesMm: prismVertices(p.sides, capRadiusMm, capDistanceMm),
+      edges: prismEdges(p.sides),
+    },
+    strip: {
+      widthMm: p.widthMm,
+      previewThicknessMm: 0.25,
+      miterLimit: 4,
+      vFold: { angleDeg: 90, orientation: 'outward' },
+    },
+    joint: { kind: 'vertex-tab-lock', tabLengthMm: 10 },
+    ports: [],
+  };
+  return {
+    ...base,
+    id: newId('design'),
+    name: p.name,
+    createdAt: now,
+    updatedAt: now,
+    carrier: { family: 'dodecahedron', circumradiusMm: p.circumradiusMm },
+    units: [unit],
+    placements: [{
+      id: 'placement_prism',
+      label: `${p.sides} 棱柱`,
+      anchorDomain: p.anchorDomain,
+      symmetry: 'icosahedral-rotation',
+      anchorFilter: [],
+      colorOffset: 0,
+      layers: [{
+        id: 'layer_prism',
+        unitId: unit.id,
+        scale: 1,
+        // d = 0：中平面过球心。这不是一个可调值，是这个结构成立的条件（§4）
+        radialOffsetMm: -p.anchorPerCircumradius * p.circumradiusMm,
+        phaseDeg: p.phaseDeg,
+        handedness: 'right',
+        colorIndex: 0,
+        // 经典配色：每根棱柱一色
+        colorPerGroup: true,
+      }],
+    }],
+    weave: {
+      ...base.weave,
+      // §6：复合体的上下关系是几何给定的，交替 parity 在这里必然冲突。
+      // 其余 weave 参数保持默认（交叉容差 12 mm）——形状搜索交付的文档也是这一份，
+      // 于是「预设 = 搜索找到的那个点」在指标上逐项可比。
+      mode: 'none',
+    },
   };
 }
 

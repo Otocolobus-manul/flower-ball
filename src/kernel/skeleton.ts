@@ -191,6 +191,20 @@ export function skeletonSpec(path: SkeletonPath): SkeletonSpec {
   };
 }
 
+/**
+ * 按比例整体缩放骨架：形状、顶点度数、各端折片角都不变，只改大小。
+ * 与 `scaleFrameToEdgeLength` 是同一件事的骨架版——坐标 `s` 落到单元路径上时要用它。
+ */
+export function scaleSkeletonPath(path: SkeletonPath, factor: number): SkeletonPath {
+  if (path.kind === 'polyhedral-skeleton') {
+    return { ...path, edgeLengthMm: path.edgeLengthMm * factor };
+  }
+  return {
+    ...path,
+    verticesMm: path.verticesMm.map(([x, y, z]) => [x * factor, y * factor, z * factor] as const),
+  };
+}
+
 /** 该骨架的棱数（= 一份拷贝有几条纸带），供 UI 与文档说明使用 */
 export function skeletonEdgeCount(solid: SkeletonSolid): number {
   return specAtUnitEdgeLength(solid).edges.length;
